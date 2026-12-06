@@ -32,7 +32,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
 STATE_VERSION = 1
@@ -77,29 +77,35 @@ def current_login() -> str:
     return gh_run(["api", "user", "--jq", ".login"]).strip()
 
 
-def open_prs(login: str) -> list[dict]:
-    """Open PRs you authored (public only). One `gh pr list --json` call."""
-    out = gh_run([
-        "pr", "list", "--author", "@me", "--state", "open", "--limit", "100",
-        "--json", "number,title,url,isDraft,reviewDecision,mergeable,mergeStateStatus,"
-                  "updatedAt,statusCheckRollup,author",
-    ])
-    try:
-        prs = json.loads(out or "[]")
-    except json.JSONDecodeError as exc:
-        raise NotifyError(f"gh returned invalid JSON: {exc}") from exc
-    result = []
-    for pr in prs or []:
-        if not isinstance(pr, dict) or "number" not in pr:
-            continue
-        result.append(normalize_pr(pr))
-    return result
+PR_FRAGMENT = """
+fragment PrFields on PullRequest {
+  number
+  title
+  url
+  isDraft
+  reviewDecision
+  mergeable
+  mergeStateStatus
+  updatedAt
+  statusCheckRollup {
+    contexts(first: 100) {
+      nodes {
+        __typename
+        ... on CheckRun { name status conclusion }
+        ... on StatusContext { context state }
+      }
+    }
+  }
+}
+"""
 
 
-def normalize_pr(pr: dict) -> dict:
-    """Flatten gh JSON into the shape snapshot/classify expect."""
+def normalize_pr(pr: dict, repo: str = "") -> dict:
+    """Flatten gh/GraphQL JSON into the shape snapshot/classify expect."""
     checks = []
     rollup = pr.get("statusCheckRollup") or []
+    if isinstance(rollup, dict):
+        rollup = (rollup.get("contexts") or {}).get("nodes") or []
     for c in rollup:
         if isinstance(c, dict):
             checks.append({
@@ -107,7 +113,10 @@ def normalize_pr(pr: dict) -> dict:
                 "status": c.get("status") or "",
                 "conclusion": c.get("conclusion") or c.get("state") or "",
             })
+    repository = pr.get("repository") or {}
+    resolved_repo = repo or str(repository.get("nameWithOwner") or "")
     return {
+        "repo": resolved_repo,
         "number": pr.get("number"),
         "title": pr.get("title") or "",
         "url": pr.get("url") or "",
@@ -118,6 +127,72 @@ def normalize_pr(pr: dict) -> dict:
         "updatedAt": pr.get("updatedAt") or "",
         "statusCheckRollup": checks,
     }
+
+
+def parse_prs_graphql(data: dict) -> list[dict]:
+    """Owned public PRs + authored PRs, deduplicated by repo#number."""
+    found: dict[str, dict] = {}
+
+    def add(pr: dict, repo: str) -> None:
+        if not isinstance(pr, dict) or "number" not in pr:
+            return
+        normalized = normalize_pr(pr, repo)
+        if not normalized["repo"]:
+            return
+        found[f"{normalized['repo'].lower()}#{normalized['number']}"] = normalized
+
+    viewer = (data or {}).get("viewer") or {}
+    repositories = (viewer.get("repositories") or {}).get("nodes") or []
+    for repo_node in repositories:
+        name = str(repo_node.get("nameWithOwner") or "")
+        if not name:
+            continue
+        for pr in ((repo_node.get("pullRequests") or {}).get("nodes") or []):
+            add(pr, name)
+
+    authored = (data or {}).get("authored") or {}
+    for node in authored.get("nodes") or []:
+        repository = node.get("repository") or {}
+        if repository.get("isPrivate"):
+            continue
+        add(node, str(repository.get("nameWithOwner") or ""))
+
+    return sorted(found.values(), key=lambda p: (p["repo"].lower(), p["number"]))
+
+
+def fetch_prs(login: str) -> list[dict]:
+    """One GraphQL sweep: owned public repos + authored PRs (read-only)."""
+    safe_login = "".join(ch for ch in login if ch.isalnum() or ch in "-_")
+    query = f"""
+query {{
+  viewer {{
+    repositories(first: 100, ownerAffiliations: OWNER, isFork: false, privacy: PUBLIC) {{
+      nodes {{
+        nameWithOwner
+        pullRequests(first: 20, states: OPEN) {{ nodes {{ ...PrFields }} }}
+      }}
+    }}
+  }}
+  authored: search(query: "is:pr is:open author:{safe_login}", type: ISSUE, first: 100) {{
+    nodes {{ ... on PullRequest {{ ...PrFields repository {{ nameWithOwner isPrivate }} }} }}
+  }}
+}}
+{PR_FRAGMENT}
+"""
+    out = gh_run(["api", "graphql", "-f", f"query={query}"], timeout=120)
+    try:
+        payload = json.loads(out or "{}")
+    except json.JSONDecodeError as exc:
+        raise NotifyError(f"gh returned invalid JSON: {exc}") from exc
+    errors = payload.get("errors") or []
+    if errors:
+        raise NotifyError(str(errors[0].get("message") or "GraphQL error"))
+    return parse_prs_graphql(payload.get("data") or {})
+
+
+def open_prs(login: str) -> list[dict]:
+    """Backwards-compatible alias for fetch_prs()."""
+    return fetch_prs(login)
 
 
 def classify(pr: dict) -> str:
@@ -255,12 +330,13 @@ def format_alert(repo: str, pr: dict, changes: list[str]) -> str:
 
 def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tuple[int, list[str]]:
     """One poll cycle. Returns (alerts_sent, log_lines)."""
-    prs = open_prs(login)
+    prs = fetch_prs(login)
     muted = time.time() < float(state.get("muted_until") or 0)
     alerts = []
     current: dict[str, dict] = {}
     for pr in prs:
-        key = f"{login}#{pr['number']}"
+        repo = str(pr.get("repo") or login)
+        key = f"{repo}#{pr['number']}"
         snap = snapshot(pr)
         current[key] = snap
         old = (state.get("prs") or {}).get(key)
@@ -269,10 +345,11 @@ def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tup
         else:
             changes = diff_snapshots(old, snap)
         if changes and not muted:
-            alerts.append(format_alert(login, pr, changes))
-    # Prs that disappeared (merged/closed): report once.
+            alerts.append(format_alert(repo, pr, changes))
+    # Prs that disappeared (merged/closed): report once. Legacy keys
+    # without "owner/repo" (pre-0.2 state) are pruned silently.
     for key in list((state.get("prs") or {}).keys()):
-        if key not in current and not muted:
+        if key not in current and "/" in key and not muted:
             alerts.append(f"[CLOSED] {key} is no longer open")
     state["prs"] = current
     if alerts and not muted:

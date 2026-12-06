@@ -13,6 +13,7 @@ import tgnotifier as tg
 
 def sample_pr(number=1, title="Fix thing", checks=None, **overrides):
     pr = {
+        "repo": "me/repo",
         "number": number,
         "title": title,
         "url": f"https://github.com/me/repo/pull/{number}",
@@ -52,13 +53,13 @@ class TestSweep(unittest.TestCase):
     def test_new_pr_alerts_once_then_silent(self):
         state = tg.load_state(Path(tempfile.mktemp()))
         fake = FakeTelegram()
-        with patch.object(tg, "open_prs", return_value=[sample_pr()]):
+        with patch.object(tg, "fetch_prs", return_value=[sample_pr()]):
             sent, _ = tg.sweep_once(state, "me", "123", fake)
         self.assertEqual(sent, 1)
         self.assertEqual(len(fake.sent), 1)
 
         fake2 = FakeTelegram()
-        with patch.object(tg, "open_prs", return_value=[sample_pr()]):
+        with patch.object(tg, "fetch_prs", return_value=[sample_pr()]):
             sent2, _ = tg.sweep_once(state, "me", "123", fake2)
         self.assertEqual(sent2, 0)
         self.assertEqual(fake2.sent, [])
@@ -66,11 +67,11 @@ class TestSweep(unittest.TestCase):
     def test_check_failure_alerts_with_changed_checks(self):
         state = tg.load_state(Path(tempfile.mktemp()))
         fake = FakeTelegram()
-        with patch.object(tg, "open_prs", return_value=[sample_pr()]):
+        with patch.object(tg, "fetch_prs", return_value=[sample_pr()]):
             tg.sweep_once(state, "me", "123", fake)
         failing = sample_pr(checks=[{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}])
         fake2 = FakeTelegram()
-        with patch.object(tg, "open_prs", return_value=[failing]):
+        with patch.object(tg, "fetch_prs", return_value=[failing]):
             sent, lines = tg.sweep_once(state, "me", "123", fake2)
         self.assertEqual(sent, 1)
         self.assertIn("checks:", lines[0])
@@ -79,16 +80,16 @@ class TestSweep(unittest.TestCase):
         state = tg.load_state(Path(tempfile.mktemp()))
         state["muted_until"] = 9999999999
         fake = FakeTelegram()
-        with patch.object(tg, "open_prs", return_value=[sample_pr()]):
+        with patch.object(tg, "fetch_prs", return_value=[sample_pr()]):
             sent, _ = tg.sweep_once(state, "me", "123", fake)
         self.assertEqual(sent, 0)
         self.assertEqual(fake.sent, [])
-        self.assertIn("me#1", state["prs"])
+        self.assertIn("me/repo#1", state["prs"])
 
 
 class TestCommands(unittest.TestCase):
     def test_status_from_allowlisted_chat(self):
-        state = {"prs": {"me#1": {"status": "waiting", "title": "x"}}, "muted_until": 0}
+        state = {"prs": {"me/repo#1": {"status": "waiting", "title": "x"}}, "muted_until": 0}
         fake = FakeTelegram()
         msgs = [{"message": {"chat": {"id": 123}, "text": "/status"}}]
         tg.handle_commands(state, fake, "123", msgs)
@@ -110,6 +111,40 @@ class TestState(unittest.TestCase):
             p.write_text("{not json", encoding="utf-8")
             state = tg.load_state(p)
             self.assertEqual(state["prs"], {})
+
+
+class TestRepoKeys(unittest.TestCase):
+    def test_same_number_in_two_repos_does_not_collide(self):
+        state = tg.load_state(Path(tempfile.mktemp()))
+        fake = FakeTelegram()
+        prs = [sample_pr(1, "A", repo="me/a"), sample_pr(1, "B", repo="me/b")]
+        with patch.object(tg, "fetch_prs", return_value=prs):
+            sent, lines = tg.sweep_once(state, "me", "123", fake)
+        self.assertEqual(sent, 2)  # two alerts, one batched Telegram message
+        self.assertIn("me/a#1", state["prs"])
+        self.assertIn("me/b#1", state["prs"])
+        self.assertEqual(len(fake.sent), 1)
+        self.assertIn("me/a#1", fake.sent[0][1])
+        self.assertIn("me/b#1", fake.sent[0][1])
+
+    def test_parse_graphql_dedupes_and_skips_private_authored(self):
+        def node(num, repo, private=False):
+            return {
+                "number": num, "title": f"PR{num}", "url": "u", "isDraft": False,
+                "reviewDecision": "", "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN", "updatedAt": "",
+                "repository": {"nameWithOwner": repo, "isPrivate": private},
+            }
+
+        data = {
+            "viewer": {"repositories": {"nodes": [
+                {"nameWithOwner": "me/owned", "pullRequests": {"nodes": [node(2, "me/owned")]}},
+            ]}},
+            "authored": {"nodes": [node(2, "me/owned"), node(3, "other/pub"), node(4, "other/priv", private=True)]},
+        }
+        prs = tg.parse_prs_graphql(data)
+        keys = [f"{p['repo']}#{p['number']}" for p in prs]
+        self.assertEqual(keys, ["me/owned#2", "other/pub#3"])
 
 
 if __name__ == "__main__":
