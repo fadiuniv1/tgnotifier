@@ -210,5 +210,16 @@ class TestTruncationWarnings(unittest.TestCase):
         self.assertEqual(err.getvalue(), "")
 
 
+class TestAtomicState(unittest.TestCase):
+    def test_save_load_roundtrip_leaves_no_temp(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "state.json"
+            state = {"version": tg.STATE_VERSION, "prs": {"me/repo#1": {"status": "waiting"}}, "muted_until": 0, "offset": 5}
+            tg.save_state(path, state)
+            loaded = tg.load_state(path)
+            self.assertEqual(loaded["prs"]["me/repo#1"]["status"], "waiting")
+            self.assertEqual([p.name for p in Path(td).iterdir()], ["state.json"])
+
+
 if __name__ == "__main__":
     unittest.main()
