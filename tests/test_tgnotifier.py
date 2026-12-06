@@ -147,5 +147,38 @@ class TestRepoKeys(unittest.TestCase):
         self.assertEqual(keys, ["me/owned#2", "other/pub#3"])
 
 
+class TestDigest(unittest.TestCase):
+    NOW = None
+
+    def setUp(self):
+        from datetime import datetime, timezone
+        self.NOW = datetime(2026, 12, 7, tzinfo=timezone.utc)
+
+    def test_empty_digest_is_all_quiet(self):
+        text = tg.build_digest([], now=self.NOW)
+        self.assertIn("All quiet", text)
+
+    def test_digest_groups_needs_stale_and_mergeable(self):
+        failing = sample_pr(1, "Broken", checks=[{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}], updatedAt="2026-12-07T00:00:00Z")
+        clean = sample_pr(2, "Good", updatedAt="2026-12-07T00:00:00Z")
+        old = sample_pr(3, "Old", updatedAt="2026-11-20T00:00:00Z")
+        text = tg.build_digest([failing, clean, old], now=self.NOW, stale_days=7)
+        self.assertIn("Needs attention (1)", text)
+        self.assertIn("failing: test", text)
+        self.assertIn("Mergeable (1)", text)
+        self.assertIn("Stale >=7 days (1)", text)
+        self.assertIn("17d quiet", text)
+
+    def test_digest_command_sends_summary(self):
+        state = {"prs": {}, "muted_until": 0}
+        fake = FakeTelegram()
+        msgs = [{"message": {"chat": {"id": 123}, "text": "/digest"}}]
+        with patch.object(tg, "fetch_prs", return_value=[sample_pr()]):
+            tg.handle_commands(state, fake, "123", msgs, login="me")
+        self.assertEqual(len(fake.sent), 1)
+        self.assertIn("Morning digest", fake.sent[0][1])
+        self.assertIn("me/repo#1", state["prs"])
+
+
 if __name__ == "__main__":
     unittest.main()
