@@ -43,13 +43,19 @@ From now on, run the same command in the background (or on a schedule).
 ```sh
 python tgnotifier.py --chat-id 12345             # watch forever (300s poll)
 python tgnotifier.py --chat-id 12345 --once      # one sweep, then exit
+python tgnotifier.py --chat-id 12345 --digest    # one morning-digest message, then exit
 python tgnotifier.py --chat-id 12345 --interval 600
 ```
+
+The digest groups PRs into needs-attention, mergeable, and stale
+(no activity for `--stale-days`, default 7). It sends even when
+everything is quiet, so it works as a daily 8am briefing from cron.
 
 Telegram commands (only your chat id is obeyed):
 
 - `/status` — watching count + mute state
 - `/prs` — list tracked PRs
+- `/digest` — send the morning digest now
 - `/mute 2` — silence alerts for 2 hours (`/mute` alone = 1 hour)
 - `/unmute` — resume alerts
 

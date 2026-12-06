@@ -32,7 +32,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
 STATE_VERSION = 1
@@ -328,6 +328,87 @@ def format_alert(repo: str, pr: dict, changes: list[str]) -> str:
     return "\n".join(lines)
 
 
+def age_days(updated_at: str, now: datetime | None = None) -> float | None:
+    if not updated_at:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(updated_at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return max(0.0, (current - parsed).total_seconds() / 86400)
+
+
+def build_digest(prs: list[dict], now: datetime | None = None, stale_days: float = 7) -> str:
+    """One-message morning digest grouped by what needs the human."""
+    current = now or datetime.now(timezone.utc)
+    needs: list[dict] = []
+    mergeable: list[dict] = []
+    stale: list[tuple[dict, float]] = []
+    other = 0
+    for pr in prs:
+        status = classify(pr)
+        days = age_days(str(pr.get("updatedAt") or ""), current)
+        is_stale = days is not None and days >= stale_days and status != "draft"
+        if is_stale:
+            stale.append((pr, days))
+        if status == "needs-attention":
+            needs.append(pr)
+        elif status == "mergeable" and not is_stale:
+            mergeable.append(pr)
+        elif not is_stale:
+            other += 1
+
+    def line(pr: dict) -> str:
+        failed = failing_checks(pr)
+        suffix = f" — failing: {', '.join(failed[:3])}" if failed else ""
+        return f"  - {pr.get('repo') or '?'}#{pr.get('number')}: {pr.get('title')}{suffix}"
+
+    lines = [f"Morning digest ({current.date().isoformat()})", ""]
+    if not prs:
+        lines.append("All quiet — no open PRs tracked.")
+        return "\n".join(lines)
+
+    lines.append(f"Needs attention ({len(needs)})")
+    lines.extend(line(pr) for pr in needs[:10] or [])
+    if not needs:
+        lines.append("  - none")
+    if len(needs) > 10:
+        lines.append(f"  +{len(needs) - 10} more")
+
+    lines.extend(["", f"Mergeable ({len(mergeable)})"])
+    lines.extend(line(pr) for pr in mergeable[:10] or [])
+    if not mergeable:
+        lines.append("  - none")
+    if len(mergeable) > 10:
+        lines.append(f"  +{len(mergeable) - 10} more")
+
+    lines.extend(["", f"Stale >={stale_days:g} days ({len(stale)})"])
+    for pr, days in stale[:10]:
+        lines.append(f"  - {pr.get('repo') or '?'}#{pr.get('number')}: {pr.get('title')} ({days:.0f}d quiet)")
+    if not stale:
+        lines.append("  - none")
+    if len(stale) > 10:
+        lines.append(f"  +{len(stale) - 10} more")
+
+    lines.extend(["", f"Watching {len(prs)} open PR(s), {other} waiting/draft."])
+    return "\n".join(lines)
+
+
+def send_digest(state: dict, login: str, chat_id: str, telegram: Telegram, stale_days: float = 7) -> str:
+    prs = fetch_prs(login)
+    state["prs"] = {
+        f"{pr.get('repo') or login}#{pr['number']}": snapshot(pr) for pr in prs
+    }
+    text = build_digest(prs, stale_days=stale_days)
+    telegram.send(chat_id, text)
+    return text
+
+
 def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tuple[int, list[str]]:
     """One poll cycle. Returns (alerts_sent, log_lines)."""
     prs = fetch_prs(login)
@@ -357,7 +438,9 @@ def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tup
     return len(alerts), alerts
 
 
-def handle_commands(state: dict, telegram: Telegram, chat_id: str, messages: list[dict]) -> None:
+def handle_commands(
+    state: dict, telegram: Telegram, chat_id: str, messages: list[dict], login: str | None = None
+) -> None:
     allowed = {str(chat_id)}
     now = time.time()
     for msg in messages:
@@ -388,12 +471,20 @@ def handle_commands(state: dict, telegram: Telegram, chat_id: str, messages: lis
         elif cmd == "/unmute":
             state["muted_until"] = 0
             telegram.send(chat_id, "Alerts resumed.")
+        elif cmd == "/digest":
+            if not login:
+                telegram.send(chat_id, "Digest unavailable: login unknown.")
+                continue
+            try:
+                send_digest(state, login, chat_id, telegram)
+            except NotifyError as exc:
+                telegram.send(chat_id, f"Digest failed: {exc}")
         elif cmd == "/prs":
             prs = state.get("prs") or {}
             if not prs:
                 telegram.send(chat_id, "No open PRs tracked yet.")
             else:
-                lines = [f"#{k.split('#')[-1]} [{v.get('status')}] {v.get('title')}" for k, v in sorted(prs.items())]
+                lines = [f"{k} [{v.get('status')}] {v.get('title')}" for k, v in sorted(prs.items())]
                 telegram.send(chat_id, "\n".join(lines[:20]))
 
 
@@ -407,6 +498,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state", default=".tgnotifier-state.json", help="state file path")
     parser.add_argument("--interval", type=int, default=300, help="poll interval seconds (default 300)")
     parser.add_argument("--once", action="store_true", help="run one sweep and exit")
+    parser.add_argument("--digest", action="store_true", help="send one morning-digest message and exit")
+    parser.add_argument("--stale-days", type=float, default=7, help="days without activity before a PR is stale in the digest (default 7)")
     parser.add_argument("--get-chat-id", action="store_true", help="print chat ids from recent messages and exit")
     args = parser.parse_args(argv)
 
@@ -440,13 +533,27 @@ def main(argv: list[str] | None = None) -> int:
         print(f"tgnotifier: {exc}", file=sys.stderr)
         return 2
 
+    if args.stale_days < 0:
+        print("tgnotifier: --stale-days cannot be negative", file=sys.stderr)
+        return 2
+
     state = load_state(state_path)
+
+    if args.digest:
+        try:
+            send_digest(state, login, args.chat_id, telegram, stale_days=args.stale_days)
+            save_state(state_path, state)
+        except NotifyError as exc:
+            print(f"tgnotifier: {exc}", file=sys.stderr)
+            return 2
+        return 0
+
     while True:
         try:
             # Drain Telegram commands between sweeps.
             updates = telegram.updates(offset=state.get("offset"), timeout_poll=0)
             if updates:
-                handle_commands(state, telegram, args.chat_id, updates)
+                handle_commands(state, telegram, args.chat_id, updates, login=login)
                 state["offset"] = int(updates[-1].get("update_id") or 0) + 1
             sent, _lines = sweep_once(state, login, args.chat_id, telegram)
             save_state(state_path, state)
