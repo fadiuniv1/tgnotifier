@@ -1,9 +1,10 @@
 # tgnotifier
 
-One-file Telegram watcher for your GitHub PRs. It polls with the GitHub
-CLI and sends a Telegram message only when a PR actually changes — new
-PR, failing CI, review requesting changes, merge conflict, or a PR that
-disappeared — and stays silent otherwise.
+One-file Telegram watcher for your GitHub PRs. It polls (read-only, via
+the GitHub CLI) open PRs in your owned public repositories plus PRs you
+authored elsewhere, and sends a Telegram message only when a PR actually
+changes — new PR, failing CI, review requesting changes, merge conflict,
+or a PR that disappeared — and stays silent otherwise.
 
 No third-party dependencies. Python 3.11+ and `gh` (logged in) is enough.
 
