@@ -180,5 +180,35 @@ class TestDigest(unittest.TestCase):
         self.assertIn("me/repo#1", state["prs"])
 
 
+class TestTruncationWarnings(unittest.TestCase):
+    def test_warns_on_each_truncated_connection(self):
+        import contextlib
+        import io
+
+        data = {
+            "viewer": {"repositories": {
+                "pageInfo": {"hasNextPage": True},
+                "nodes": [{"nameWithOwner": "me/big", "pullRequests": {"pageInfo": {"hasNextPage": True}, "nodes": []}}],
+            }},
+            "authored": {"pageInfo": {"hasNextPage": True}, "nodes": []},
+        }
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            tg._warn_truncation(data)
+        out = err.getvalue()
+        self.assertIn("100 owned repositories", out)
+        self.assertIn("me/big", out)
+        self.assertIn("authored search", out)
+
+    def test_no_warning_when_complete(self):
+        import contextlib
+        import io
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            tg._warn_truncation({"viewer": {"repositories": {"pageInfo": {"hasNextPage": False}, "nodes": []}}, "authored": {"pageInfo": {"hasNextPage": False}}})
+        self.assertEqual(err.getvalue(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

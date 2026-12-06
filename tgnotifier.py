@@ -187,7 +187,27 @@ query {{
     errors = payload.get("errors") or []
     if errors:
         raise NotifyError(str(errors[0].get("message") or "GraphQL error"))
-    return parse_prs_graphql(payload.get("data") or {})
+    data = payload.get("data") or {}
+    _warn_truncation(data)
+    return parse_prs_graphql(data)
+
+
+def _warn_truncation(data: dict) -> None:
+    """Never silently truncate: name any connection that has more pages."""
+    viewer = data.get("viewer") or {}
+    repositories = viewer.get("repositories") or {}
+    if (repositories.get("pageInfo") or {}).get("hasNextPage"):
+        print("tgnotifier: warning: more than 100 owned repositories; only the first 100 were checked", file=sys.stderr)
+    for repo_node in repositories.get("nodes") or []:
+        pull_requests = repo_node.get("pullRequests") or {}
+        if (pull_requests.get("pageInfo") or {}).get("hasNextPage"):
+            print(
+                f"tgnotifier: warning: {repo_node.get('nameWithOwner')}: more than 20 open PRs; only the first 20 were checked",
+                file=sys.stderr,
+            )
+    authored = data.get("authored") or {}
+    if (authored.get("pageInfo") or {}).get("hasNextPage"):
+        print("tgnotifier: warning: authored search has more than 100 results; only the first 100 were checked", file=sys.stderr)
 
 
 def open_prs(login: str) -> list[dict]:
