@@ -1055,7 +1055,9 @@ def sweep_once(
         for alert in alerts:
             text = format_alert_html(alert)
             texts.append(text)
-            markup = alert_keyboard(alert, proposed_map)
+            # Closed PRs have no tracked state to ack/snooze; dead buttons
+            # would only answer "Unknown alert".
+            markup = alert_keyboard(alert, proposed_map) if alert["pr"] is not None else None
             record_before = proposed_alerts.get(alert["key"]) or {}
             target_chat = str(rules.get(alert["repo"].lower(), {}).get("chat_id") or chat_id)
             message_id = record_before.get("message_id")
