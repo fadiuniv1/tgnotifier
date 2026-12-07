@@ -654,5 +654,21 @@ class TestClosedAlerts(unittest.TestCase):
             self.assertIsNone(fake.sent[-1][2].get("reply_markup"))
 
 
+class TestCaseInsensitiveKeys(unittest.TestCase):
+    def test_ack_and_snooze_resolve_lowercase_keys(self):
+        state = {
+            "prs": {"Me/Repo#1": tg.snapshot(sample_pr())},
+            "alerts": {},
+            "muted_until": 0,
+        }
+        fake = FakeTelegram()
+        tg.handle_commands(state, fake, "123", [{"message": {"chat": {"id": 123}, "text": "/ack me/repo#1"}}])
+        self.assertIn("Acknowledged Me/Repo#1", fake.sent[-1][1])
+        self.assertIn("ack_fingerprint", state["alerts"]["Me/Repo#1"])
+        tg.handle_commands(state, fake, "123", [{"message": {"chat": {"id": 123}, "text": "/snooze 2h ME/REPO#1"}}])
+        self.assertGreater(state["alerts"]["Me/Repo#1"]["snoozed_until"], 0)
+        self.assertIn("Snoozed Me/Repo#1", fake.sent[-1][1])
+
+
 if __name__ == "__main__":
     unittest.main()
