@@ -20,6 +20,7 @@ No third-party dependencies. Python 3.11+, `gh` logged in.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import shutil
@@ -32,7 +33,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
 STATE_VERSION = 1
@@ -307,23 +308,42 @@ class Telegram:
 # State
 # ---------------------------------------------------------------------------
 
+def _empty_state() -> dict:
+    return {
+        "version": STATE_VERSION,
+        "prs": {},
+        "muted_until": 0,
+        "offset": None,
+        "alerts": {},
+        "repo_snoozed_until": {},
+        "last_sweep": None,
+        "callback_map": {},
+    }
+
+
 def load_state(path: Path) -> dict:
     if not path.exists():
-        return {"version": STATE_VERSION, "prs": {}, "muted_until": 0, "offset": None}
+        return _empty_state()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         print(f"tgnotifier: warning: ignoring unreadable state file {path}: {exc}", file=sys.stderr)
-        return {"version": STATE_VERSION, "prs": {}, "muted_until": 0, "offset": None}
+        return _empty_state()
     if not isinstance(data, dict) or not isinstance(data.get("prs"), dict):
         print(f"tgnotifier: warning: ignoring state file {path}: unexpected shape", file=sys.stderr)
-        return {"version": STATE_VERSION, "prs": {}, "muted_until": 0, "offset": None}
-    return {
-        "version": STATE_VERSION,
-        "prs": data.get("prs") or {},
-        "muted_until": data.get("muted_until") or 0,
-        "offset": data.get("offset"),
-    }
+        return _empty_state()
+    state = _empty_state()
+    state["prs"] = data.get("prs") or {}
+    state["muted_until"] = data.get("muted_until") or 0
+    state["offset"] = data.get("offset")
+    if isinstance(data.get("alerts"), dict):
+        state["alerts"] = data["alerts"]
+    if isinstance(data.get("repo_snoozed_until"), dict):
+        state["repo_snoozed_until"] = data["repo_snoozed_until"]
+    if isinstance(data.get("callback_map"), dict):
+        state["callback_map"] = data["callback_map"]
+    state["last_sweep"] = data.get("last_sweep")
+    return state
 
 
 def save_state(path: Path, state: dict) -> None:
@@ -346,9 +366,89 @@ def save_state(path: Path, state: dict) -> None:
 # Core loop
 # ---------------------------------------------------------------------------
 
-def format_alert(repo: str, pr: dict, changes: list[str]) -> str:
+LEVEL_COOLDOWN = {"critical": 3600.0, "warning": 86400.0, "info": 0.0}
+LEVEL_ORDER = {"info": 0, "warning": 1, "critical": 2}
+STALE_CRITICAL_DAYS = 30.0
+
+
+def fingerprint_snapshot(snap: dict) -> str:
+    return json.dumps(snap, sort_keys=True)
+
+
+def severity_for(pr: dict, now: datetime, stale_days: float = 7) -> tuple[str, str]:
     status = classify(pr)
-    lines = [f"[{status.upper()}] {repo}#{pr['number']}: {pr['title']}"]
+    if status == "needs-attention":
+        return "critical", "needs attention"
+    days = age_days(str(pr.get("updatedAt") or ""), now)
+    if days is not None and status != "draft":
+        if days >= STALE_CRITICAL_DAYS:
+            return "critical", f"stale {days:.0f}d"
+        if days >= stale_days:
+            return "warning", f"stale {days:.0f}d"
+    return "info", status
+
+
+def decide_alerts(
+    prs: list[dict],
+    old_prs: dict,
+    alert_state: dict,
+    repo_snoozed: dict,
+    now_ts: float,
+    stale_days: float = 7,
+    login: str = "",
+) -> tuple[list[dict], dict[str, dict]]:
+    """Pure alarm decision: which alerts are due now, and new snapshots."""
+    now_dt = datetime.fromtimestamp(now_ts, timezone.utc)
+    current: dict[str, dict] = {}
+    alerts: list[dict] = []
+
+    for pr in prs:
+        repo = str(pr.get("repo") or login)
+        key = f"{repo}#{pr['number']}"
+        snap = snapshot(pr)
+        current[key] = snap
+        record = alert_state.get(key) or {}
+        if float(repo_snoozed.get(repo) or 0) > now_ts:
+            continue
+        if float(record.get("snoozed_until") or 0) > now_ts:
+            continue
+        fingerprint = fingerprint_snapshot(snap)
+        if record.get("ack_fingerprint") == fingerprint:
+            continue
+        old = old_prs.get(key)
+        changes = ["new PR"] if old is None else diff_snapshots(old, snap)
+        level, reason = severity_for(pr, now_dt, stale_days)
+        level_up = LEVEL_ORDER[level] > LEVEL_ORDER.get(str(record.get("last_level") or "info"), 0)
+        last_sent = float(record.get("last_sent") or 0)
+        cooldown = LEVEL_COOLDOWN.get(level, 0)
+        repeat_due = cooldown > 0 and bool(last_sent) and (now_ts - last_sent) >= cooldown
+        if changes or level_up or repeat_due:
+            alerts.append({
+                "key": key, "repo": repo, "number": pr["number"],
+                "level": level, "reason": reason, "pr": pr,
+                "changes": changes, "fingerprint": fingerprint,
+            })
+
+    for key in old_prs:
+        if key in current or "/" not in key:
+            continue
+        repo = key.rsplit("#", 1)[0]
+        record = alert_state.get(key) or {}
+        if float(repo_snoozed.get(repo) or 0) > now_ts:
+            continue
+        if float(record.get("snoozed_until") or 0) > now_ts:
+            continue
+        alerts.append({
+            "key": key, "repo": repo, "number": key.rsplit("#", 1)[-1],
+            "level": "info", "reason": "closed", "pr": None,
+            "changes": ["closed"], "fingerprint": "",
+        })
+    return alerts, current
+
+
+def format_alert(repo: str, pr: dict, changes: list[str], level: str | None = None) -> str:
+    status = (level or classify(pr)).upper()
+    lines = [f"[{status}] {repo}#{pr['number']}: {pr['title']}"]
     if changes:
         lines.extend(f"  - {c}" for c in changes)
     failed = failing_checks(pr)
@@ -443,33 +543,60 @@ def send_digest(state: dict, login: str, chat_id: str, telegram: Telegram, stale
 def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tuple[int, list[str]]:
     """One poll cycle. Returns (alerts_sent, log_lines)."""
     prs = fetch_prs(login)
-    muted = time.time() < float(state.get("muted_until") or 0)
-    alerts = []
-    current: dict[str, dict] = {}
-    for pr in prs:
-        repo = str(pr.get("repo") or login)
-        key = f"{repo}#{pr['number']}"
-        snap = snapshot(pr)
-        current[key] = snap
-        old = (state.get("prs") or {}).get(key)
-        if old is None:
-            changes = ["new PR"]
+    now_ts = time.time()
+    muted = now_ts < float(state.get("muted_until") or 0)
+    proposed_alerts = copy.deepcopy(state.get("alerts") or {})
+    alerts, current = decide_alerts(
+        prs,
+        state.get("prs") or {},
+        proposed_alerts,
+        state.get("repo_snoozed_until") or {},
+        now_ts,
+        stale_days=float(state.get("stale_days") or 7),
+        login=login,
+    )
+    texts: list[str] = []
+    for alert in alerts:
+        if alert["pr"] is None:
+            texts.append(f"[CLOSED] {alert['key']} is no longer open")
         else:
-            changes = diff_snapshots(old, snap)
-        if changes and not muted:
-            alerts.append(format_alert(repo, pr, changes))
-    # Prs that disappeared (merged/closed): report once. Legacy keys
-    # without "owner/repo" (pre-0.2 state) are pruned silently.
-    for key in list((state.get("prs") or {}).keys()):
-        if key not in current and "/" in key and not muted:
-            alerts.append(f"[CLOSED] {key} is no longer open")
+            texts.append(format_alert(alert["repo"], alert["pr"], alert["changes"], alert["level"]))
     # Advance state only after a successful send: if sending fails the
     # exception propagates with old state intact, so the next cycle
     # retries the same alerts instead of silently dropping them.
-    if alerts and not muted:
-        telegram.send(chat_id, "\n\n".join(alerts))
+    if texts and not muted:
+        telegram.send(chat_id, "\n\n".join(texts))
+        for alert in alerts:
+            record = proposed_alerts.setdefault(alert["key"], {})
+            record.update({
+                "fingerprint": alert["fingerprint"],
+                "last_level": alert["level"],
+                "last_sent": now_ts,
+                "count": int(record.get("count") or 0) + 1,
+            })
     state["prs"] = current
-    return len(alerts), alerts
+    state["alerts"] = {k: v for k, v in proposed_alerts.items() if k in current}
+    state["last_sweep"] = now_ts
+    if muted:
+        return 0, []
+    return len(texts), texts
+
+
+def parse_duration_token(token: str) -> float | None:
+    """Parse one duration token (bare hours, or suffix m/h/d). None = invalid."""
+    value = token.strip().lower()
+    multiplier = 1.0
+    if value.endswith("m"):
+        multiplier, value = 1 / 60, value[:-1]
+    elif value.endswith("h"):
+        value = value[:-1]
+    elif value.endswith("d"):
+        multiplier, value = 24.0, value[:-1]
+    try:
+        hours = float(value) * multiplier
+    except ValueError:
+        return None
+    return hours if hours > 0 else None
 
 
 def parse_mute_hours(text: str) -> float | None:
@@ -477,19 +604,7 @@ def parse_mute_hours(text: str) -> float | None:
     parts = text.split()
     if len(parts) < 2:
         return 1.0
-    token = parts[1].strip().lower()
-    multiplier = 1.0
-    if token.endswith("m"):
-        multiplier, token = 1 / 60, token[:-1]
-    elif token.endswith("h"):
-        token = token[:-1]
-    elif token.endswith("d"):
-        multiplier, token = 24.0, token[:-1]
-    try:
-        hours = float(token) * multiplier
-    except ValueError:
-        return None
-    return hours if hours > 0 else None
+    return parse_duration_token(parts[1])
 
 
 def process_updates(
@@ -519,7 +634,7 @@ def handle_commands(
         text = str(((msg.get("message") or {}).get("text") or "")).strip()
         if sender_chat not in allowed or not text:
             continue
-        cmd = text.split()[0].lower()
+        cmd = text.split()[0].lower().split("@")[0]
         if cmd == "/status":
             muted = float(state.get("muted_until") or 0) > now
             telegram.send(
@@ -528,6 +643,42 @@ def handle_commands(
                 f"watching {len(state.get('prs') or {})} PR(s)\n"
                 f"muted: {'yes' if muted else 'no'}",
             )
+        elif cmd == "/ack":
+            parts = text.split()
+            alerts_state = state.setdefault("alerts", {})
+            if len(parts) < 2:
+                active = [
+                    k for k, v in sorted(alerts_state.items())
+                    if str(v.get("last_level") or "") in {"critical", "warning"}
+                ]
+                if active:
+                    telegram.send(chat_id, "Active alarms:\n" + "\n".join(f"  - {k}" for k in active[:20]) + "\nUsage: /ack <repo>#<number>")
+                else:
+                    telegram.send(chat_id, "No active alarms to acknowledge.")
+                continue
+            key = parts[1]
+            snap = (state.get("prs") or {}).get(key)
+            if snap is None:
+                telegram.send(chat_id, f"Unknown PR {key}. Use /prs to list tracked PRs.")
+                continue
+            record = alerts_state.setdefault(key, {})
+            record["ack_fingerprint"] = fingerprint_snapshot(snap)
+            telegram.send(chat_id, f"Acknowledged {key}.")
+        elif cmd == "/snooze":
+            parts = text.split()
+            args_tail = parts[1:]
+            key = next((p for p in args_tail if "#" in p), None)
+            duration_token = next((p for p in args_tail if p != key), None)
+            hours = parse_duration_token(duration_token) if duration_token else 24.0
+            if key is None or hours is None:
+                telegram.send(chat_id, "Usage: /snooze [duration] <repo>#<number> (e.g. /snooze 1d me/repo#12)")
+                continue
+            if key not in (state.get("prs") or {}) and key not in (state.get("alerts") or {}):
+                telegram.send(chat_id, f"Unknown PR {key}. Use /prs to list tracked PRs.")
+                continue
+            record = state.setdefault("alerts", {}).setdefault(key, {})
+            record["snoozed_until"] = now + hours * 3600
+            telegram.send(chat_id, f"Snoozed {key} for {hours:g} hour(s).")
         elif cmd == "/mute":
             hours = parse_mute_hours(text)
             if hours is None:

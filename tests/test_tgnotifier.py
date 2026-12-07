@@ -280,5 +280,60 @@ class TestAlertRetry(unittest.TestCase):
         self.assertIn("me/repo#1", state["prs"])
 
 
+class TestAlarmEngine(unittest.TestCase):
+    NOW = 1767225600.0  # 2026-01-01T00:00:00Z
+
+    def decide(self, pr, old=None, records=None, now=None):
+        return tg.decide_alerts(
+            [pr], old or {}, records or {}, {}, now or self.NOW,
+            stale_days=7, login="me",
+        )
+
+    def test_new_failing_pr_is_critical(self):
+        pr = sample_pr(checks=[{"name": "t", "status": "COMPLETED", "conclusion": "FAILURE"}], updatedAt="2025-12-31T00:00:00Z")
+        alerts, current = self.decide(pr)
+        self.assertEqual(alerts[0]["level"], "critical")
+
+    def test_stale_warning_then_no_immediate_repeat(self):
+        pr = sample_pr(updatedAt="2025-12-20T00:00:00Z")  # 12 days before NOW
+        alerts, current = self.decide(pr)
+        self.assertEqual(alerts[0]["level"], "warning")
+        fp = tg.fingerprint_snapshot(current["me/repo#1"])
+        records = {"me/repo#1": {"fingerprint": fp, "last_level": "warning", "last_sent": self.NOW}}
+        alerts2, _ = self.decide(pr, old=current, records=records, now=self.NOW + 3600)
+        self.assertEqual(alerts2, [])
+
+    def test_stale_escalates_to_critical_at_30d(self):
+        pr = sample_pr(updatedAt="2025-11-20T00:00:00Z")
+        alerts, _ = self.decide(pr)
+        self.assertEqual(alerts[0]["level"], "critical")
+
+    def test_ack_suppresses_until_fingerprint_changes(self):
+        pr = sample_pr(checks=[{"name": "t", "status": "COMPLETED", "conclusion": "FAILURE"}], updatedAt="2025-12-31T00:00:00Z")
+        _alerts, current = self.decide(pr)
+        records = {"me/repo#1": {"ack_fingerprint": tg.fingerprint_snapshot(current["me/repo#1"]), "last_level": "critical", "last_sent": self.NOW}}
+        alerts2, _ = self.decide(pr, old=current, records=records, now=self.NOW + 7200)
+        self.assertEqual(alerts2, [])
+
+    def test_snooze_suppresses(self):
+        pr = sample_pr(checks=[{"name": "t", "status": "COMPLETED", "conclusion": "FAILURE"}])
+        records = {"me/repo#1": {"snoozed_until": self.NOW + 86400}}
+        alerts, _ = self.decide(pr, records=records)
+        self.assertEqual(alerts, [])
+
+    def test_ack_and_snooze_commands(self):
+        state = {
+            "prs": {"me/repo#1": tg.snapshot(sample_pr())},
+            "alerts": {},
+            "muted_until": 0,
+        }
+        fake = FakeTelegram()
+        tg.handle_commands(state, fake, "123", [{"message": {"chat": {"id": 123}, "text": "/ack me/repo#1"}}])
+        self.assertIn("ack_fingerprint", state["alerts"]["me/repo#1"])
+        tg.handle_commands(state, fake, "123", [{"message": {"chat": {"id": 123}, "text": "/snooze 2h me/repo#1"}}])
+        self.assertGreater(state["alerts"]["me/repo#1"]["snoozed_until"], 0)
+        self.assertIn("Snoozed", fake.sent[-1][1])
+
+
 if __name__ == "__main__":
     unittest.main()
