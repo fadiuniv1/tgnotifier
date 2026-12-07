@@ -29,13 +29,14 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
 STATE_VERSION = 1
@@ -464,6 +465,94 @@ def save_state(path: Path, state: dict) -> None:
         raise
 
 
+def _default_config() -> dict:
+    return {"quiet_hours": None, "stale_days": 7.0, "repos": None, "rules": {}}
+
+
+def _parse_quiet_hours(value: object) -> tuple[int, int] | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError("quiet_hours must be a string like \"22:00-08:00\"")
+    parts = value.split("-", 1)
+    if len(parts) != 2:
+        raise TypeError(f"quiet_hours must look like HH:MM-HH:MM, got {value!r}")
+    parsed = []
+    for part in parts:
+        bits = part.strip().split(":")
+        if len(bits) != 2:
+            raise TypeError(f"quiet_hours must look like HH:MM-HH:MM, got {value!r}")
+        hour, minute = int(bits[0]), int(bits[1])
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError(f"quiet_hours time out of range: {value!r}")
+        parsed.append(hour * 60 + minute)
+    if parsed[0] == parsed[1]:
+        raise ValueError("quiet_hours start and end must differ")
+    return parsed[0], parsed[1]
+
+
+def load_config(path: Path | str | None = None) -> dict:
+    """Load optional tgnotifier.toml. Raises NotifyError on bad config."""
+    config = _default_config()
+    if path is None:
+        candidate = Path("tgnotifier.toml")
+        if not candidate.exists():
+            return config
+        path = candidate
+    cfg_path = Path(path)
+    try:
+        if not cfg_path.exists():
+            raise NotifyError(f"config file not found: {cfg_path}")
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TypeError("config must be a TOML table")
+        config["quiet_hours"] = _parse_quiet_hours(data.get("quiet_hours"))
+        if "stale_days" in data:
+            stale = float(data["stale_days"])
+            if stale < 0:
+                raise ValueError("stale_days cannot be negative")
+            config["stale_days"] = stale
+        repos = data.get("repos")
+        if repos is not None:
+            if not isinstance(repos, list) or not all(isinstance(r, str) for r in repos):
+                raise TypeError("repos must be a list of strings")
+            config["repos"] = {r.lower() for r in repos}
+        watch = data.get("watch", [])
+        if not isinstance(watch, list):
+            raise TypeError("[[watch]] must be a list of tables")
+        for item in watch:
+            if not isinstance(item, dict) or not item.get("repo"):
+                raise TypeError("each [[watch]] entry needs a repo")
+            rule: dict[str, object] = {}
+            if "stale_days" in item:
+                stale = float(item["stale_days"])
+                if stale < 0:
+                    raise ValueError("watch stale_days cannot be negative")
+                rule["stale_days"] = stale
+            if item.get("chat_id") is not None:
+                rule["chat_id"] = str(item["chat_id"])
+            config["rules"][str(item["repo"]).lower()] = rule
+    except NotifyError:
+        raise
+    except (OSError, tomllib.TOMLDecodeError, TypeError, ValueError) as exc:
+        raise NotifyError(f"invalid config {cfg_path}: {exc}") from exc
+    return config
+
+
+def _quiet_at(minutes: int, window: tuple[int, int]) -> bool:
+    start, end = window
+    if start < end:
+        return start <= minutes < end
+    return minutes >= start or minutes < end
+
+
+def is_quiet(now_ts: float, quiet_hours: tuple[int, int] | None) -> bool:
+    if quiet_hours is None:
+        return False
+    lt = time.localtime(now_ts)
+    return _quiet_at(lt.tm_hour * 60 + lt.tm_min, quiet_hours)
+
+
 # ---------------------------------------------------------------------------
 # Core loop
 # ---------------------------------------------------------------------------
@@ -498,6 +587,8 @@ def decide_alerts(
     now_ts: float,
     stale_days: float = 7,
     login: str = "",
+    stale_by_repo: dict | None = None,
+    quiet: bool = False,
 ) -> tuple[list[dict], dict[str, dict]]:
     """Pure alarm decision: which alerts are due now, and new snapshots."""
     now_dt = datetime.fromtimestamp(now_ts, timezone.utc)
@@ -519,7 +610,10 @@ def decide_alerts(
             continue
         old = old_prs.get(key)
         changes = ["new PR"] if old is None else diff_snapshots(old, snap)
-        level, reason = severity_for(pr, now_dt, stale_days)
+        per_repo_stale = float((stale_by_repo or {}).get(repo.lower(), stale_days))
+        level, reason = severity_for(pr, now_dt, per_repo_stale)
+        if quiet and level != "critical":
+            continue
         level_up = LEVEL_ORDER[level] > LEVEL_ORDER.get(str(record.get("last_level") or "info"), 0)
         last_sent = float(record.get("last_sent") or 0)
         cooldown = LEVEL_COOLDOWN.get(level, 0)
@@ -539,6 +633,8 @@ def decide_alerts(
         if float(repo_snoozed.get(repo) or 0) > now_ts:
             continue
         if float(record.get("snoozed_until") or 0) > now_ts:
+            continue
+        if quiet:
             continue
         alerts.append({
             "key": key, "repo": repo, "number": key.rsplit("#", 1)[-1],
@@ -695,21 +791,33 @@ def send_digest(state: dict, login: str, chat_id: str, telegram: Telegram, stale
     return text
 
 
-def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tuple[int, list[str]]:
+def sweep_once(
+    state: dict, login: str, chat_id: str, telegram: Telegram, config: dict | None = None
+) -> tuple[int, list[str]]:
     """One poll cycle. Returns (alerts_sent, log_lines)."""
+    cfg = config or {}
+    rules = cfg.get("rules") or {}
     fetch_warnings: list[str] = []
     prs = fetch_prs(login, warnings_out=fetch_warnings)
+    allow_repos = cfg.get("repos")
+    if allow_repos:
+        prs = [p for p in prs if str(p.get("repo") or "").lower() in allow_repos]
     now_ts = time.time()
     muted = now_ts < float(state.get("muted_until") or 0)
     proposed_alerts = copy.deepcopy(state.get("alerts") or {})
+    stale_by_repo = {
+        repo: rule["stale_days"] for repo, rule in rules.items() if "stale_days" in rule
+    }
     alerts, current = decide_alerts(
         prs,
         state.get("prs") or {},
         proposed_alerts,
         state.get("repo_snoozed_until") or {},
         now_ts,
-        stale_days=float(state.get("stale_days") or 7),
+        stale_days=float(cfg.get("stale_days") or state.get("stale_days") or 7),
         login=login,
+        stale_by_repo=stale_by_repo,
+        quiet=is_quiet(now_ts, cfg.get("quiet_hours")),
     )
     proposed_map = dict(state.get("callback_map") or {})
     texts: list[str] = []
@@ -722,12 +830,14 @@ def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tup
             texts.append(text)
             markup = alert_keyboard(alert, proposed_map)
             record_before = proposed_alerts.get(alert["key"]) or {}
+            target_chat = str(rules.get(alert["repo"].lower(), {}).get("chat_id") or chat_id)
             message_id = record_before.get("message_id")
+            same_chat = str(record_before.get("message_chat_id") or target_chat) == target_chat
             edited = False
-            if message_id and record_before.get("fingerprint") != alert["fingerprint"]:
+            if same_chat and message_id and record_before.get("fingerprint") != alert["fingerprint"]:
                 try:
                     telegram.edit_message(
-                        chat_id, int(message_id), text,
+                        target_chat, int(message_id), text,
                         reply_markup=markup, parse_mode="HTML",
                     )
                     edited = True
@@ -735,7 +845,7 @@ def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tup
                     edited = False
             if not edited:
                 result = telegram.send(
-                    chat_id, text, reply_markup=markup, parse_mode="HTML",
+                    target_chat, text, reply_markup=markup, parse_mode="HTML",
                 )
                 if isinstance(result, dict) and result.get("message_id") is not None:
                     message_id = result["message_id"]
@@ -746,6 +856,7 @@ def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tup
                 "last_sent": now_ts,
                 "count": int(record.get("count") or 0) + 1,
                 "last_text": text,
+                "message_chat_id": target_chat,
             })
             if message_id is not None:
                 record["message_id"] = message_id
@@ -787,16 +898,20 @@ def parse_mute_hours(text: str) -> float | None:
     return parse_duration_token(parts[1])
 
 
-def handle_callbacks(state: dict, telegram: Telegram, chat_id: str, updates: list[dict]) -> None:
-    """Inline-button taps. Only the allowlisted chat is obeyed."""
+def handle_callbacks(
+    state: dict, telegram: Telegram, chat_id: str, updates: list[dict],
+    allowed_chats: set[str] | None = None,
+) -> None:
+    """Inline-button taps. Only allowlisted chats are obeyed."""
     now = time.time()
+    allowed = {str(chat_id)} | {str(c) for c in (allowed_chats or set())}
     for upd in updates:
         callback = upd.get("callback_query")
         if not isinstance(callback, dict):
             continue
         message = callback.get("message") or {}
         sender_chat = str((message.get("chat") or {}).get("id") or "")
-        if sender_chat != str(chat_id):
+        if sender_chat not in allowed:
             continue
         callback_id = str(callback.get("id") or "")
         action, _, alias = str(callback.get("data") or "").partition(":")
@@ -829,13 +944,14 @@ def handle_callbacks(state: dict, telegram: Telegram, chat_id: str, updates: lis
         base = str(record.get("last_text") or _esc(key))
         if message_id is not None:
             try:
-                telegram.edit_message(chat_id, int(message_id), base + suffix, parse_mode="HTML")
+                telegram.edit_message(sender_chat, int(message_id), base + suffix, parse_mode="HTML")
             except NotifyError:
                 pass
 
 
 def process_updates(
-    state: dict, telegram: Telegram, chat_id: str, updates: list[dict], login: str | None = None
+    state: dict, telegram: Telegram, chat_id: str, updates: list[dict], login: str | None = None,
+    allowed_chats: set[str] | None = None,
 ) -> None:
     """Handle one batch, then advance the offset even if a reply failed.
 
@@ -844,7 +960,7 @@ def process_updates(
     """
     messages = [u for u in updates if isinstance(u.get("message"), dict)]
     try:
-        handle_callbacks(state, telegram, chat_id, updates)
+        handle_callbacks(state, telegram, chat_id, updates, allowed_chats=allowed_chats)
     except NotifyError as exc:
         print(f"tgnotifier: callback handling failed: {exc}", file=sys.stderr)
     try:
@@ -996,7 +1112,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--interval", type=int, default=300, help="poll interval seconds (default 300)")
     parser.add_argument("--once", action="store_true", help="run one sweep and exit")
     parser.add_argument("--digest", action="store_true", help="send one morning-digest message and exit")
-    parser.add_argument("--stale-days", type=float, default=7, help="days without activity before a PR is stale in the digest (default 7)")
+    parser.add_argument("--config", help="config file path (default: tgnotifier.toml if present)")
+    parser.add_argument("--stale-days", type=float, default=None, help="days without activity before a PR is stale (overrides config; default 7)")
     parser.add_argument("--get-chat-id", action="store_true", help="print chat ids from recent messages and exit")
     args = parser.parse_args(argv)
 
@@ -1024,8 +1141,22 @@ def main(argv: list[str] | None = None) -> int:
         print("tgnotifier: --chat-id is required (use --get-chat-id first)", file=sys.stderr)
         return 2
 
+    try:
+        cfg = load_config(Path(args.config) if args.config else None)
+    except NotifyError as exc:
+        print(f"tgnotifier: {exc}", file=sys.stderr)
+        return 2
+    effective_stale = args.stale_days if args.stale_days is not None else float(cfg.get("stale_days") or 7)
+    if effective_stale < 0:
+        print("tgnotifier: --stale-days cannot be negative", file=sys.stderr)
+        return 2
+    cfg["stale_days"] = effective_stale
+    allowed_chats = {
+        str(rule["chat_id"]) for rule in (cfg.get("rules") or {}).values() if rule.get("chat_id")
+    }
+
     state = load_state(state_path)
-    state["stale_days"] = args.stale_days
+    state["stale_days"] = effective_stale
     if state.get("load_warning"):
         if notify_warning(state, telegram, args.chat_id, "corrupt-state", str(state["load_warning"])):
             state["load_warning"] = None
@@ -1042,13 +1173,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"tgnotifier: {exc}", file=sys.stderr)
         return 2
 
-    if args.stale_days < 0:
-        print("tgnotifier: --stale-days cannot be negative", file=sys.stderr)
-        return 2
-
     if args.digest:
         try:
-            send_digest(state, login, args.chat_id, telegram, stale_days=args.stale_days)
+            send_digest(state, login, args.chat_id, telegram, stale_days=effective_stale)
             save_state(state_path, state)
         except NotifyError as exc:
             print(f"tgnotifier: {exc}", file=sys.stderr)
@@ -1066,8 +1193,11 @@ def main(argv: list[str] | None = None) -> int:
             # Drain Telegram commands between sweeps.
             updates = telegram.updates(offset=state.get("offset"), timeout_poll=0)
             if updates:
-                process_updates(state, telegram, args.chat_id, updates, login=login)
-            sent, _lines = sweep_once(state, login, args.chat_id, telegram)
+                process_updates(
+                    state, telegram, args.chat_id, updates, login=login,
+                    allowed_chats=allowed_chats,
+                )
+            sent, _lines = sweep_once(state, login, args.chat_id, telegram, config=cfg)
             save_state(state_path, state)
             if sent:
                 print(f"[{datetime.now(timezone.utc).isoformat()}] sent {sent} alert(s)")

@@ -74,6 +74,24 @@ quiet for 30 days escalates to critical.
 State lives in `.tgnotifier-state.json` next to where you run it.
 Delete it to start fresh. It never contains your token.
 
+## Configuration file
+
+Optional `tgnotifier.toml` in the working directory (or `--config <path>`):
+
+```toml
+quiet_hours = "22:00-08:00"   # warnings/info deferred to digest; critical still sends
+stale_days = 7
+repos = ["me/repo"]           # optional allowlist; omit to watch everything
+
+[[watch]]
+repo = "me/important"
+stale_days = 3
+chat_id = "12345"             # route this repo's alerts to another chat
+```
+
+CLI `--stale-days` overrides the config value when set. Invalid config
+exits with a clear error instead of a traceback.
+
 ## What counts as a change
 
 The script stores a small fingerprint per PR (status, review decision,
