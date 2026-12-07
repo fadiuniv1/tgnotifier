@@ -821,8 +821,14 @@ def build_digest(prs: list[dict], now: datetime | None = None, stale_days: float
     return "\n".join(lines)
 
 
-def send_digest(state: dict, login: str, chat_id: str, telegram: Telegram, stale_days: float = 7) -> str:
+def send_digest(
+    state: dict, login: str, chat_id: str, telegram: Telegram,
+    stale_days: float = 7, config: dict | None = None,
+) -> str:
     prs = fetch_prs(login)
+    allow_repos = (config or {}).get("repos")
+    if allow_repos:
+        prs = [p for p in prs if str(p.get("repo") or "").lower() in allow_repos]
     state["prs"] = {
         f"{pr.get('repo') or login}#{pr['number']}": snapshot(pr) for pr in prs
     }
@@ -863,6 +869,12 @@ def cert_days_remaining(hostname: str, port: int = 443, timeout: int = 10) -> fl
 def _watcher_due(record: dict, fingerprint: str, level: str, now_ts: float) -> bool:
     if record.get("fingerprint") != fingerprint:
         return True
+    # Same fingerprint but never actually sent (suppressed by mute/quiet):
+    # become due as soon as suppression ends.
+    if not record.get("last_sent") and level != "info":
+        return True
+    if LEVEL_ORDER.get(level, 0) > LEVEL_ORDER.get(str(record.get("last_level") or "info"), 0):
+        return True
     cooldown = LEVEL_COOLDOWN.get(level, 0)
     if cooldown <= 0:
         return False
@@ -884,8 +896,9 @@ def run_watchers(
         nonlocal sent
         record = watchers.setdefault(key, {})
         if muted or (quiet and level != "critical"):
+            # Remember the observed state, but do not mark it delivered:
+            # _watcher_due() will fire once suppression ends.
             record["fingerprint"] = fingerprint
-            record["last_level"] = level
             return False
         try:
             telegram.send(target, text, parse_mode="HTML")
@@ -1169,7 +1182,7 @@ def handle_callbacks(
 
 def process_updates(
     state: dict, telegram: Telegram, chat_id: str, updates: list[dict], login: str | None = None,
-    allowed_chats: set[str] | None = None,
+    allowed_chats: set[str] | None = None, config: dict | None = None,
 ) -> None:
     """Handle one batch, then advance the offset even if a reply failed.
 
@@ -1182,7 +1195,7 @@ def process_updates(
     except NotifyError as exc:
         print(f"tgnotifier: callback handling failed: {exc}", file=sys.stderr)
     try:
-        handle_commands(state, telegram, chat_id, messages, login=login)
+        handle_commands(state, telegram, chat_id, messages, login=login, config=config)
     except NotifyError as exc:
         print(f"tgnotifier: command reply failed: {exc}", file=sys.stderr)
     if updates:
@@ -1213,7 +1226,8 @@ def _typing(telegram: Telegram, chat_id: str) -> None:
 
 
 def handle_commands(
-    state: dict, telegram: Telegram, chat_id: str, messages: list[dict], login: str | None = None
+    state: dict, telegram: Telegram, chat_id: str, messages: list[dict], login: str | None = None,
+    config: dict | None = None,
 ) -> None:
     allowed = {str(chat_id)}
     now = time.time()
@@ -1304,7 +1318,7 @@ def handle_commands(
                 continue
             _typing(telegram, chat_id)
             try:
-                send_digest(state, login, chat_id, telegram)
+                send_digest(state, login, chat_id, telegram, config=config)
             except NotifyError as exc:
                 telegram.send(chat_id, f"Digest failed: {exc}")
         elif cmd == "/prs":
@@ -1393,7 +1407,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.digest:
         try:
-            send_digest(state, login, args.chat_id, telegram, stale_days=effective_stale)
+            send_digest(state, login, args.chat_id, telegram, stale_days=effective_stale, config=cfg)
             save_state(state_path, state)
         except NotifyError as exc:
             print(f"tgnotifier: {exc}", file=sys.stderr)
@@ -1413,7 +1427,7 @@ def main(argv: list[str] | None = None) -> int:
             if updates:
                 process_updates(
                     state, telegram, args.chat_id, updates, login=login,
-                    allowed_chats=allowed_chats,
+                    allowed_chats=allowed_chats, config=cfg,
                 )
             sent, _lines = sweep_once(state, login, args.chat_id, telegram, config=cfg)
             save_state(state_path, state)

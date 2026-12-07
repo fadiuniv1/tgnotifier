@@ -596,5 +596,29 @@ class TestWatchers(unittest.TestCase):
         self.assertEqual(cfg["logwatch"][0]["keyword"], "ERROR")
 
 
+class TestWatcherSuppression(unittest.TestCase):
+    def test_muted_down_alert_fires_after_unmute(self):
+        state = tg.load_state(Path(tempfile.mktemp()))
+        state["muted_until"] = 2000.0
+        fake = FakeTelegram()
+        cfg = {"quiet_hours": None, "stale_days": 7.0, "repos": None, "rules": {},
+               "uptime": [{"name": "site", "url": "https://example.com", "expected": 200}], "logwatch": []}
+        with patch.object(tg, "fetch_url_status", return_value=500), patch.object(tg, "cert_days_remaining", return_value=90):
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", 1000.0), 0)
+            state["muted_until"] = 0
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", 1060.0), 1)
+
+    def test_digest_respects_repos_allowlist(self):
+        state = {}
+        fake = FakeTelegram()
+        cfg = {"repos": {"me/keep"}}
+        prs = [sample_pr(1, "Keep", repo="me/keep"), sample_pr(2, "Drop", repo="me/drop")]
+        with patch.object(tg, "fetch_prs", return_value=prs):
+            text = tg.send_digest(state, "me", "123", fake, config=cfg)
+        self.assertIn("me/keep#1", text)
+        self.assertNotIn("me/drop#2", text)
+        self.assertNotIn("me/drop#2", state["prs"])
+
+
 if __name__ == "__main__":
     unittest.main()
