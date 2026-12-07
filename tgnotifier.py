@@ -463,9 +463,12 @@ def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tup
     for key in list((state.get("prs") or {}).keys()):
         if key not in current and "/" in key and not muted:
             alerts.append(f"[CLOSED] {key} is no longer open")
-    state["prs"] = current
+    # Advance state only after a successful send: if sending fails the
+    # exception propagates with old state intact, so the next cycle
+    # retries the same alerts instead of silently dropping them.
     if alerts and not muted:
         telegram.send(chat_id, "\n\n".join(alerts))
+    state["prs"] = current
     return len(alerts), alerts
 
 
