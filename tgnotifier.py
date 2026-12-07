@@ -163,7 +163,7 @@ def parse_prs_graphql(data: dict) -> list[dict]:
     return sorted(found.values(), key=lambda p: (p["repo"].lower(), p["number"]))
 
 
-def fetch_prs(login: str) -> list[dict]:
+def fetch_prs(login: str, warnings_out: list[str] | None = None) -> list[dict]:
     """One GraphQL sweep: owned public repos + authored PRs (read-only)."""
     safe_login = "".join(ch for ch in login if ch.isalnum() or ch in "-_")
     query = f"""
@@ -191,26 +191,29 @@ query {{
     if errors:
         raise NotifyError(str(errors[0].get("message") or "GraphQL error"))
     data = payload.get("data") or {}
-    _warn_truncation(data)
+    truncation_warnings = _warn_truncation(data)
+    if warnings_out is not None:
+        warnings_out.extend(truncation_warnings)
     return parse_prs_graphql(data)
 
 
-def _warn_truncation(data: dict) -> None:
+def _warn_truncation(data: dict) -> list[str]:
     """Never silently truncate: name any connection that has more pages."""
+    warnings: list[str] = []
     viewer = data.get("viewer") or {}
     repositories = viewer.get("repositories") or {}
     if (repositories.get("pageInfo") or {}).get("hasNextPage"):
-        print("tgnotifier: warning: more than 100 owned repositories; only the first 100 were checked", file=sys.stderr)
+        warnings.append("more than 100 owned repositories; only the first 100 were checked")
     for repo_node in repositories.get("nodes") or []:
         pull_requests = repo_node.get("pullRequests") or {}
         if (pull_requests.get("pageInfo") or {}).get("hasNextPage"):
-            print(
-                f"tgnotifier: warning: {repo_node.get('nameWithOwner')}: more than 20 open PRs; only the first 20 were checked",
-                file=sys.stderr,
-            )
+            warnings.append(f"{repo_node.get('nameWithOwner')}: more than 20 open PRs; only the first 20 were checked")
     authored = data.get("authored") or {}
     if (authored.get("pageInfo") or {}).get("hasNextPage"):
-        print("tgnotifier: warning: authored search has more than 100 results; only the first 100 were checked", file=sys.stderr)
+        warnings.append("authored search has more than 100 results; only the first 100 were checked")
+    for warning in warnings:
+        print(f"tgnotifier: warning: {warning}", file=sys.stderr)
+    return warnings
 
 
 def open_prs(login: str) -> list[dict]:
@@ -378,6 +381,9 @@ def _empty_state() -> dict:
         "repo_snoozed_until": {},
         "last_sweep": None,
         "callback_map": {},
+        "warnings": {},
+        "last_error": None,
+        "load_warning": None,
     }
 
 
@@ -387,11 +393,17 @@ def load_state(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        print(f"tgnotifier: warning: ignoring unreadable state file {path}: {exc}", file=sys.stderr)
-        return _empty_state()
+        msg = f"ignoring unreadable state file {path}: {exc}"
+        print(f"tgnotifier: warning: {msg}", file=sys.stderr)
+        state = _empty_state()
+        state["load_warning"] = msg
+        return state
     if not isinstance(data, dict) or not isinstance(data.get("prs"), dict):
-        print(f"tgnotifier: warning: ignoring state file {path}: unexpected shape", file=sys.stderr)
-        return _empty_state()
+        msg = f"ignoring state file {path}: unexpected shape"
+        print(f"tgnotifier: warning: {msg}", file=sys.stderr)
+        state = _empty_state()
+        state["load_warning"] = msg
+        return state
     state = _empty_state()
     state["prs"] = data.get("prs") or {}
     state["muted_until"] = data.get("muted_until") or 0
@@ -402,8 +414,38 @@ def load_state(path: Path) -> dict:
         state["repo_snoozed_until"] = data["repo_snoozed_until"]
     if isinstance(data.get("callback_map"), dict):
         state["callback_map"] = data["callback_map"]
+    if isinstance(data.get("warnings"), dict):
+        state["warnings"] = data["warnings"]
+    if isinstance(data.get("last_error"), dict):
+        state["last_error"] = data["last_error"]
     state["last_sweep"] = data.get("last_sweep")
     return state
+
+
+WARNING_THROTTLE_SECONDS = 86400.0
+
+
+def notify_warning(
+    state: dict,
+    telegram: Telegram,
+    chat_id: str,
+    warn_type: str,
+    text: str,
+    now_ts: float | None = None,
+) -> bool:
+    """Send a throttled tool warning (max one per type per day)."""
+    now = time.time() if now_ts is None else now_ts
+    sent = state.setdefault("warnings", {})
+    last = sent.get(warn_type)
+    if last is not None and now - float(last) < WARNING_THROTTLE_SECONDS:
+        return False
+    try:
+        telegram.send(chat_id, f"⚠️ tgnotifier warning [{warn_type}]\n{text[:1000]}")
+    except NotifyError as exc:
+        state["last_error"] = {"message": str(exc), "at": now}
+        return False
+    sent[warn_type] = now
+    return True
 
 
 def save_state(path: Path, state: dict) -> None:
@@ -655,7 +697,8 @@ def send_digest(state: dict, login: str, chat_id: str, telegram: Telegram, stale
 
 def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tuple[int, list[str]]:
     """One poll cycle. Returns (alerts_sent, log_lines)."""
-    prs = fetch_prs(login)
+    fetch_warnings: list[str] = []
+    prs = fetch_prs(login, warnings_out=fetch_warnings)
     now_ts = time.time()
     muted = now_ts < float(state.get("muted_until") or 0)
     proposed_alerts = copy.deepcopy(state.get("alerts") or {})
@@ -712,6 +755,8 @@ def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tup
         alias: key for alias, key in proposed_map.items() if key in current
     }
     state["last_sweep"] = now_ts
+    if fetch_warnings:
+        notify_warning(state, telegram, chat_id, "truncation", "; ".join(fetch_warnings), now_ts)
     if muted:
         return 0, []
     return len(texts), texts
@@ -862,12 +907,15 @@ def handle_commands(
                 datetime.fromtimestamp(float(last), timezone.utc).isoformat()
                 if last else "never"
             )
+            last_error = state.get("last_error") or {}
+            error_text = str(last_error.get("message") or "none")[:160]
             telegram.send(
                 chat_id,
                 f"tgnotifier {__version__}\n"
                 f"watching {len(state.get('prs') or {})} PR(s)\n"
                 f"active alarms: {active}\n"
                 f"last sweep: {last_text}\n"
+                f"last error: {error_text}\n"
                 f"muted: {'yes' if muted else 'no'}",
             )
         elif cmd == "/ack":
@@ -976,18 +1024,27 @@ def main(argv: list[str] | None = None) -> int:
         print("tgnotifier: --chat-id is required (use --get-chat-id first)", file=sys.stderr)
         return 2
 
+    state = load_state(state_path)
+    state["stale_days"] = args.stale_days
+    if state.get("load_warning"):
+        if notify_warning(state, telegram, args.chat_id, "corrupt-state", str(state["load_warning"])):
+            state["load_warning"] = None
+
     try:
         login = current_login()
     except NotifyError as exc:
+        state["last_error"] = {"message": str(exc), "at": time.time()}
+        notify_warning(state, telegram, args.chat_id, "gh-auth", f"GitHub login failed: {exc}")
+        try:
+            save_state(state_path, state)
+        except OSError:
+            pass
         print(f"tgnotifier: {exc}", file=sys.stderr)
         return 2
 
     if args.stale_days < 0:
         print("tgnotifier: --stale-days cannot be negative", file=sys.stderr)
         return 2
-
-    state = load_state(state_path)
-    state["stale_days"] = args.stale_days
 
     if args.digest:
         try:
@@ -1015,6 +1072,8 @@ def main(argv: list[str] | None = None) -> int:
             if sent:
                 print(f"[{datetime.now(timezone.utc).isoformat()}] sent {sent} alert(s)")
         except NotifyError as exc:
+            state["last_error"] = {"message": str(exc), "at": time.time()}
+            notify_warning(state, telegram, args.chat_id, "runtime", str(exc))
             print(f"tgnotifier: {exc}", file=sys.stderr)
         if args.once:
             return 0
