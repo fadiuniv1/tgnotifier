@@ -537,5 +537,64 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(state["prs"], {})
 
 
+class TestWatchers(unittest.TestCase):
+    NOW = 1767225600.0
+
+    def cfg(self, **kw):
+        base = {"quiet_hours": None, "stale_days": 7.0, "repos": None, "rules": {}, "uptime": [], "logwatch": []}
+        base.update(kw)
+        return base
+
+    def test_uptime_down_alerts_once_then_repeats_after_cooldown(self):
+        state = tg.load_state(Path(tempfile.mktemp()))
+        fake = FakeTelegram()
+        cfg = self.cfg(uptime=[{"name": "site", "url": "https://example.com", "expected": 200}])
+        with patch.object(tg, "fetch_url_status", return_value=500), patch.object(tg, "cert_days_remaining", return_value=90):
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", self.NOW), 1)
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", self.NOW + 60), 0)
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", self.NOW + 3601), 1)
+        self.assertIn("UP site", fake.sent[0][1])
+
+    def test_uptime_ok_first_sight_is_silent(self):
+        state = tg.load_state(Path(tempfile.mktemp()))
+        fake = FakeTelegram()
+        cfg = self.cfg(uptime=[{"name": "site", "url": "http://example.com", "expected": 200}])
+        with patch.object(tg, "fetch_url_status", return_value=200):
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", self.NOW), 0)
+
+    def test_cert_expiry_warning(self):
+        state = tg.load_state(Path(tempfile.mktemp()))
+        fake = FakeTelegram()
+        cfg = self.cfg(uptime=[{"name": "site", "url": "https://example.com", "expected": 200}])
+        with patch.object(tg, "fetch_url_status", return_value=200), patch.object(tg, "cert_days_remaining", return_value=10):
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", self.NOW), 1)
+        self.assertIn("CERT site", fake.sent[-1][1])
+        self.assertIn("expires in 10", fake.sent[-1][1])
+
+    def test_logwatch_baselines_then_alerts_on_new_matches(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "app.log"
+            log.write_text("ERROR old\n", encoding="utf-8")
+            state = tg.load_state(Path(tempfile.mktemp()))
+            fake = FakeTelegram()
+            cfg = self.cfg(logwatch=[{"name": "app", "path": str(log), "keyword": "ERROR", "ignore_case": False, "threshold": 1}])
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", self.NOW), 0)  # baseline
+            with log.open("a", encoding="utf-8") as f:
+                f.write("INFO ok\nERROR new\n")
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", self.NOW + 10), 1)
+            self.assertIn("LOG app", fake.sent[-1][1])
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", self.NOW + 20), 0)
+
+    def test_config_parses_watchers(self):
+        fd, path = tempfile.mkstemp(suffix=".toml")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write('[[uptime]]\nname = "site"\nurl = "https://example.com"\nexpected = 200\n'
+                    '[[logwatch]]\nname = "app"\npath = "/var/log/app.log"\nkeyword = "ERROR"\n')
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        cfg = tg.load_config(path)
+        self.assertEqual(cfg["uptime"][0]["name"], "site")
+        self.assertEqual(cfg["logwatch"][0]["keyword"], "ERROR")
+
+
 if __name__ == "__main__":
     unittest.main()

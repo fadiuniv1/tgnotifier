@@ -26,6 +26,8 @@ import html
 import json
 import os
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -36,7 +38,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
 STATE_VERSION = 1
@@ -385,6 +387,7 @@ def _empty_state() -> dict:
         "warnings": {},
         "last_error": None,
         "load_warning": None,
+        "watchers": {},
     }
 
 
@@ -417,6 +420,8 @@ def load_state(path: Path) -> dict:
         state["callback_map"] = data["callback_map"]
     if isinstance(data.get("warnings"), dict):
         state["warnings"] = data["warnings"]
+    if isinstance(data.get("watchers"), dict):
+        state["watchers"] = data["watchers"]
     if isinstance(data.get("last_error"), dict):
         state["last_error"] = data["last_error"]
     state["last_sweep"] = data.get("last_sweep")
@@ -466,7 +471,10 @@ def save_state(path: Path, state: dict) -> None:
 
 
 def _default_config() -> dict:
-    return {"quiet_hours": None, "stale_days": 7.0, "repos": None, "rules": {}}
+    return {
+        "quiet_hours": None, "stale_days": 7.0, "repos": None, "rules": {},
+        "uptime": [], "logwatch": [],
+    }
 
 
 def _parse_quiet_hours(value: object) -> tuple[int, int] | None:
@@ -532,6 +540,38 @@ def load_config(path: Path | str | None = None) -> dict:
             if item.get("chat_id") is not None:
                 rule["chat_id"] = str(item["chat_id"])
             config["rules"][str(item["repo"]).lower()] = rule
+        uptime = data.get("uptime", [])
+        if not isinstance(uptime, list):
+            raise TypeError("[[uptime]] must be a list of tables")
+        for item in uptime:
+            if not isinstance(item, dict) or not item.get("name") or not item.get("url"):
+                raise TypeError("each [[uptime]] entry needs name and url")
+            entry = {
+                "name": str(item["name"]),
+                "url": str(item["url"]),
+                "expected": int(item.get("expected", 200)),
+            }
+            if item.get("chat_id") is not None:
+                entry["chat_id"] = str(item["chat_id"])
+            config["uptime"].append(entry)
+        logwatch = data.get("logwatch", [])
+        if not isinstance(logwatch, list):
+            raise TypeError("[[logwatch]] must be a list of tables")
+        for item in logwatch:
+            if not isinstance(item, dict) or not item.get("name") or not item.get("path") or not item.get("keyword"):
+                raise TypeError("each [[logwatch]] entry needs name, path and keyword")
+            entry = {
+                "name": str(item["name"]),
+                "path": str(item["path"]),
+                "keyword": str(item["keyword"]),
+                "ignore_case": bool(item.get("ignore_case", False)),
+                "threshold": int(item.get("threshold", 1)),
+            }
+            if entry["threshold"] < 1:
+                raise ValueError("logwatch threshold must be at least 1")
+            if item.get("chat_id") is not None:
+                entry["chat_id"] = str(item["chat_id"])
+            config["logwatch"].append(entry)
     except NotifyError:
         raise
     except (OSError, tomllib.TOMLDecodeError, TypeError, ValueError) as exc:
@@ -791,6 +831,181 @@ def send_digest(state: dict, login: str, chat_id: str, telegram: Telegram, stale
     return text
 
 
+def fetch_url_status(url: str, timeout: int = 10) -> int:
+    """HTTP status for a URL, or 0 when the request itself failed."""
+    request = urllib.request.Request(
+        url, headers={"User-Agent": f"tgnotifier/{__version__}"}, method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return int(getattr(response, "status", 0) or 0)
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return 0
+
+
+def cert_days_remaining(hostname: str, port: int = 443, timeout: int = 10) -> float | None:
+    """Days until TLS certificate expiry, or None when it cannot be read."""
+    try:
+        context = ssl.create_default_context()
+        with socket.create_connection((hostname, port), timeout=timeout) as sock:
+            with context.wrap_socket(sock, server_hostname=hostname) as ssock:
+                cert = ssock.getpeercert()
+        parsed = datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z").replace(
+            tzinfo=timezone.utc
+        )
+    except (OSError, ssl.SSLError, KeyError, ValueError):
+        return None
+    return (parsed - datetime.now(timezone.utc)).total_seconds() / 86400
+
+
+def _watcher_due(record: dict, fingerprint: str, level: str, now_ts: float) -> bool:
+    if record.get("fingerprint") != fingerprint:
+        return True
+    cooldown = LEVEL_COOLDOWN.get(level, 0)
+    if cooldown <= 0:
+        return False
+    last_sent = float(record.get("last_sent") or 0)
+    return bool(last_sent) and (now_ts - last_sent) >= cooldown
+
+
+def run_watchers(
+    state: dict, config: dict, telegram: Telegram, default_chat: str, now_ts: float
+) -> int:
+    """Uptime/cert/log probes. Returns alerts sent; never raises NotifyError."""
+    cfg = config or {}
+    watchers = state.setdefault("watchers", {})
+    muted = now_ts < float(state.get("muted_until") or 0)
+    quiet = is_quiet(now_ts, cfg.get("quiet_hours"))
+    sent = 0
+
+    def deliver(key: str, level: str, text: str, target: str, fingerprint: str) -> bool:
+        nonlocal sent
+        record = watchers.setdefault(key, {})
+        if muted or (quiet and level != "critical"):
+            record["fingerprint"] = fingerprint
+            record["last_level"] = level
+            return False
+        try:
+            telegram.send(target, text, parse_mode="HTML")
+        except NotifyError as exc:
+            state["last_error"] = {"message": str(exc), "at": now_ts}
+            return False
+        record.update({
+            "fingerprint": fingerprint,
+            "last_level": level,
+            "last_sent": now_ts,
+            "count": int(record.get("count") or 0) + 1,
+        })
+        sent += 1
+        return True
+
+    for entry in cfg.get("uptime") or []:
+        name = str(entry["name"])
+        url = str(entry["url"])
+        target = str(entry.get("chat_id") or default_chat)
+        expected = int(entry.get("expected", 200))
+        status = fetch_url_status(url)
+        up_key = f"uptime:{name}"
+        up_record = watchers.get(up_key) or {}
+        first = not up_record
+        fingerprint = f"status:{status}"
+        level = "info" if status == expected else "critical"
+        if first and level == "info":
+            watchers[up_key] = {"fingerprint": fingerprint, "last_level": level}
+        elif _watcher_due(up_record, fingerprint, level, now_ts):
+            icon = LEVEL_ICON.get(level, "🔵")
+            text = (
+                f"<b>{icon} {_esc(level.upper())} UP { _esc(name) }</b>\n"
+                f"• {_esc(url)} -> {_esc(status)} (expected {_esc(expected)})"
+            )
+            deliver(up_key, level, text, target, fingerprint)
+
+        if urllib.parse.urlparse(url).scheme == "https":
+            host = urllib.parse.urlparse(url).hostname or ""
+            days = cert_days_remaining(host) if host else None
+            cert_key = f"cert:{name}"
+            cert_record = watchers.get(cert_key) or {}
+            if days is None:
+                bucket, cert_level = "unknown", "warning"
+            elif days <= 3:
+                bucket, cert_level = "critical", "critical"
+            elif days <= 14:
+                bucket, cert_level = "warning", "warning"
+            else:
+                bucket, cert_level = "ok", "info"
+            cert_fp = f"cert:{bucket}"
+            if not cert_record and bucket == "ok":
+                watchers[cert_key] = {"fingerprint": cert_fp, "last_level": cert_level}
+            elif _watcher_due(cert_record, cert_fp, cert_level, now_ts):
+                icon = LEVEL_ICON.get(cert_level, "🔵")
+                detail = "could not be read" if days is None else f"expires in {days:.0f} day(s)"
+                text = (
+                    f"<b>{icon} {_esc(cert_level.upper())} CERT { _esc(name) }</b>\n"
+                    f"• {_esc(host)}: {_esc(detail)}"
+                )
+                deliver(cert_key, cert_level, text, target, cert_fp)
+
+    for entry in cfg.get("logwatch") or []:
+        name = str(entry["name"])
+        target = str(entry.get("chat_id") or default_chat)
+        key = f"log:{name}"
+        record = watchers.setdefault(key, {})
+        path = Path(str(entry["path"]))
+        if path.suffix == ".gz":
+            fp = "error:gzipped-unsupported"
+            if record.get("fingerprint") != fp:
+                deliver(key, "warning", f"<b>🟡 WARNING LOG { _esc(name) }</b>\n• {_esc(path)}: gzipped logs are not supported for watch (use a plain rotated file)", target, fp)
+            continue
+        if not path.exists():
+            fp = "error:missing"
+            if record.get("fingerprint") != fp:
+                deliver(key, "warning", f"<b>🟡 WARNING LOG { _esc(name) }</b>\n• {_esc(path)}: file not found", target, fp)
+            continue
+        try:
+            size = path.stat().st_size
+            offset = int(record.get("offset") or 0)
+            if "offset" not in record:
+                # Baseline at EOF on first sight: no backfill alerts.
+                record["offset"] = size
+                record.setdefault("fingerprint", "baseline")
+                continue
+            if size < offset:
+                offset = 0
+            with path.open("r", encoding="utf-8", errors="ignore") as handle:
+                handle.seek(offset)
+                new_lines = handle.readlines()
+                new_offset = handle.tell()
+        except OSError as exc:
+            fp = f"error:{exc}"
+            if record.get("fingerprint") != fp:
+                deliver(key, "warning", f"<b>🟡 WARNING LOG { _esc(name) }</b>\n• {_esc(path)}: {_esc(exc)}", target, fp)
+            continue
+        keyword = str(entry["keyword"])
+        needle = keyword.lower() if entry.get("ignore_case") else keyword
+        hits = sum(
+            1 for line in new_lines
+            if (needle in (line.lower() if entry.get("ignore_case") else line))
+        )
+        if hits < int(entry.get("threshold", 1)):
+            record["offset"] = new_offset
+            record["fingerprint"] = f"offset:{new_offset}"
+            continue
+        level = "critical" if hits >= 10 else "warning"
+        icon = LEVEL_ICON.get(level, "🟡")
+        text = (
+            f"<b>{icon} {_esc(level.upper())} LOG { _esc(name) }</b>\n"
+            f"• {_esc(path)}: {hits} new line(s) matching {_esc(keyword)!r}"
+        )
+        if deliver(key, level, text, target, f"hits:{new_offset}:{hits}"):
+            record["offset"] = new_offset
+        elif muted or quiet:
+            record["offset"] = new_offset
+            record["fingerprint"] = f"hits:{new_offset}:{hits}"
+    return sent
+
+
 def sweep_once(
     state: dict, login: str, chat_id: str, telegram: Telegram, config: dict | None = None
 ) -> tuple[int, list[str]]:
@@ -868,9 +1083,12 @@ def sweep_once(
     state["last_sweep"] = now_ts
     if fetch_warnings:
         notify_warning(state, telegram, chat_id, "truncation", "; ".join(fetch_warnings), now_ts)
+    watcher_sent = 0
+    if cfg.get("uptime") or cfg.get("logwatch"):
+        watcher_sent = run_watchers(state, cfg, telegram, chat_id, now_ts)
     if muted:
         return 0, []
-    return len(texts), texts
+    return len(texts) + watcher_sent, texts
 
 
 def parse_duration_token(token: str) -> float | None:

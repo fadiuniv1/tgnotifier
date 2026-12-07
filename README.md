@@ -92,6 +92,26 @@ chat_id = "12345"             # route this repo's alerts to another chat
 CLI `--stale-days` overrides the config value when set. Invalid config
 exits with a clear error instead of a traceback.
 
+The same file can watch more than PRs:
+
+```toml
+[[uptime]]
+name = "site"
+url = "https://example.com"
+expected = 200            # alerts on transitions; TLS expiry warns at 14d, critical at 3d
+
+[[logwatch]]
+name = "app"
+path = "/var/log/app.log"
+keyword = "ERROR"
+ignore_case = false
+threshold = 1             # new matching lines needed to alert
+```
+
+Log watch offsets persist in the state file (first sight baselines at
+end-of-file, so old lines never alert). Watchers respect global mute
+and quiet hours, with critical bypassing quiet hours.
+
 ## What counts as a change
 
 The script stores a small fingerprint per PR (status, review decision,
