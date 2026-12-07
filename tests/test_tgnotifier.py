@@ -31,9 +31,23 @@ def sample_pr(number=1, title="Fix thing", checks=None, **overrides):
 class FakeTelegram:
     def __init__(self):
         self.sent = []
+        self.edits = []
+        self.callbacks = []
+        self.actions = []
 
-    def send(self, chat_id, text):
-        self.sent.append((chat_id, text))
+    def send(self, chat_id, text, **kwargs):
+        self.sent.append((chat_id, text, kwargs))
+        return {"message_id": len(self.sent)}
+
+    def edit_message(self, chat_id, message_id, text, **kwargs):
+        self.edits.append((chat_id, message_id, text, kwargs))
+        return {"message_id": message_id}
+
+    def answer_callback(self, callback_id, text=None):
+        self.callbacks.append((callback_id, text))
+
+    def send_chat_action(self, chat_id, action="typing"):
+        self.actions.append((chat_id, action))
 
 
 class TestClassify(unittest.TestCase):
@@ -130,9 +144,10 @@ class TestRepoKeys(unittest.TestCase):
         self.assertEqual(sent, 2)  # two alerts, one batched Telegram message
         self.assertIn("me/a#1", state["prs"])
         self.assertIn("me/b#1", state["prs"])
-        self.assertEqual(len(fake.sent), 1)
-        self.assertIn("me/a#1", fake.sent[0][1])
-        self.assertIn("me/b#1", fake.sent[0][1])
+        self.assertEqual(len(fake.sent), 2)
+        joined = " ".join(m[1] for m in fake.sent)
+        self.assertIn("me/a#1", joined)
+        self.assertIn("me/b#1", joined)
 
     def test_parse_graphql_dedupes_and_skips_private_authored(self):
         def node(num, repo, private=False):
@@ -251,7 +266,7 @@ class TestMuteParsing(unittest.TestCase):
 
     def test_offset_advances_when_reply_fails(self):
         class RaisingTelegram:
-            def send(self, chat_id, text):
+            def send(self, chat_id, text, **kwargs):
                 raise tg.NotifyError("down")
 
         state = {"prs": {}, "muted_until": 0, "offset": None}
@@ -265,7 +280,7 @@ class TestAlertRetry(unittest.TestCase):
         state = tg.load_state(Path(tempfile.mktemp()))
 
         class RaisingTelegram:
-            def send(self, chat_id, text):
+            def send(self, chat_id, text, **kwargs):
                 raise tg.NotifyError("down")
 
         with patch.object(tg, "fetch_prs", return_value=[sample_pr()]):
@@ -333,6 +348,93 @@ class TestAlarmEngine(unittest.TestCase):
         tg.handle_commands(state, fake, "123", [{"message": {"chat": {"id": 123}, "text": "/snooze 2h me/repo#1"}}])
         self.assertGreater(state["alerts"]["me/repo#1"]["snoozed_until"], 0)
         self.assertIn("Snoozed", fake.sent[-1][1])
+
+
+class TestRichReplies(unittest.TestCase):
+    def test_alerts_are_escaped_html_with_buttons(self):
+        state = tg.load_state(Path(tempfile.mktemp()))
+        fake = FakeTelegram()
+        pr = sample_pr(title="<b>evil</b> & stuff")
+        with patch.object(tg, "fetch_prs", return_value=[pr]):
+            tg.sweep_once(state, "me", "123", fake)
+        _chat, text, kwargs = fake.sent[0]
+        self.assertIn("&lt;b&gt;evil&lt;/b&gt;", text)
+        self.assertNotIn("<b>evil</b>", text)
+        self.assertEqual(kwargs.get("parse_mode"), "HTML")
+        buttons = kwargs["reply_markup"]["inline_keyboard"]
+        flat = [b for row in buttons for b in row]
+        self.assertTrue(any(b.get("text") == "Ack" for b in flat))
+        self.assertTrue(any(b.get("text") == "Open PR" for b in flat))
+
+    def test_status_change_edits_instead_of_sending(self):
+        state = tg.load_state(Path(tempfile.mktemp()))
+        fake = FakeTelegram()
+        with patch.object(tg, "fetch_prs", return_value=[sample_pr()]):
+            tg.sweep_once(state, "me", "123", fake)
+        self.assertEqual(len(fake.sent), 1)
+        failing = sample_pr(checks=[{"name": "t", "status": "COMPLETED", "conclusion": "FAILURE"}])
+        with patch.object(tg, "fetch_prs", return_value=[failing]):
+            tg.sweep_once(state, "me", "123", fake)
+        self.assertEqual(len(fake.sent), 1)
+        self.assertEqual(len(fake.edits), 1)
+        self.assertIn("CRITICAL", fake.edits[0][2])
+
+    def test_callback_ack_edits_message_and_answers(self):
+        key = "me/repo#1"
+        alias = tg.callback_alias(key)
+        state = {
+            "prs": {key: tg.snapshot(sample_pr())},
+            "alerts": {key: {"last_text": "<b>hi</b>", "last_level": "critical"}},
+            "callback_map": {alias: key},
+            "repo_snoozed_until": {},
+        }
+        fake = FakeTelegram()
+        updates = [{
+            "update_id": 7,
+            "callback_query": {
+                "id": "cb1",
+                "data": f"ack:{alias}",
+                "message": {"message_id": 42, "chat": {"id": 123}},
+            },
+        }]
+        tg.process_updates(state, fake, "123", updates)
+        self.assertEqual(state["alerts"][key]["ack_fingerprint"], tg.fingerprint_snapshot(state["prs"][key]))
+        self.assertEqual(fake.callbacks, [("cb1", "Acknowledged")])
+        self.assertEqual(fake.edits[0][1], 42)
+        self.assertIn("ACKED", fake.edits[0][2])
+        self.assertEqual(state["offset"], 8)
+
+    def test_callback_from_other_chat_ignored(self):
+        key = "me/repo#1"
+        alias = tg.callback_alias(key)
+        state = {
+            "prs": {key: tg.snapshot(sample_pr())},
+            "alerts": {},
+            "callback_map": {alias: key},
+            "repo_snoozed_until": {},
+        }
+        fake = FakeTelegram()
+        updates = [{
+            "update_id": 7,
+            "callback_query": {
+                "id": "cb1",
+                "data": f"ack:{alias}",
+                "message": {"message_id": 42, "chat": {"id": 999}},
+            },
+        }]
+        tg.process_updates(state, fake, "123", updates)
+        self.assertEqual(fake.callbacks, [])
+        self.assertEqual(state.get("alerts"), {})
+
+    def test_help_unknown_and_bot_suffix_commands(self):
+        state = {"prs": {}, "alerts": {}, "muted_until": 0}
+        fake = FakeTelegram()
+        tg.handle_commands(state, fake, "123", [{"message": {"chat": {"id": 123}, "text": "/help"}}])
+        self.assertIn("/digest", fake.sent[-1][1])
+        tg.handle_commands(state, fake, "123", [{"message": {"chat": {"id": 123}, "text": "/bogus"}}])
+        self.assertIn("Unknown command", fake.sent[-1][1])
+        tg.handle_commands(state, fake, "123", [{"message": {"chat": {"id": 123}, "text": "/ping@tgnotifier_bot"}}])
+        self.assertIn("pong", fake.sent[-1][1])
 
 
 if __name__ == "__main__":
