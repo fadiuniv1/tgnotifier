@@ -106,11 +106,18 @@ class TestCommands(unittest.TestCase):
 
 class TestState(unittest.TestCase):
     def test_corrupt_state_resets(self):
+        import contextlib
+        import io
+
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "s.json"
             p.write_text("{not json", encoding="utf-8")
-            state = tg.load_state(p)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                state = tg.load_state(p)
             self.assertEqual(state["prs"], {})
+            self.assertIn("warning", err.getvalue())
+            self.assertIn("s.json", err.getvalue())
 
 
 class TestRepoKeys(unittest.TestCase):
