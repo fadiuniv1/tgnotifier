@@ -637,5 +637,22 @@ class TestWatcherSuppression(unittest.TestCase):
         self.assertNotIn("me/drop#2", state["prs"])
 
 
+class TestClosedAlerts(unittest.TestCase):
+    def test_closed_alert_has_no_dead_buttons(self):
+        state = tg.load_state(Path(tempfile.mktemp()))
+        fake = FakeTelegram()
+        with patch.object(tg, "fetch_prs", return_value=[sample_pr()]):
+            tg.sweep_once(state, "me", "123", fake)
+        with patch.object(tg, "fetch_prs", return_value=[]):
+            sent, lines = tg.sweep_once(state, "me", "123", fake)
+        self.assertEqual(sent, 1)
+        self.assertIn("no longer open", lines[0])
+        # Edited in place (or sent) without any button markup.
+        if fake.edits:
+            self.assertIsNone(fake.edits[-1][3].get("reply_markup"))
+        else:
+            self.assertIsNone(fake.sent[-1][2].get("reply_markup"))
+
+
 if __name__ == "__main__":
     unittest.main()
