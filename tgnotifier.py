@@ -1228,6 +1228,18 @@ def _typing(telegram: Telegram, chat_id: str) -> None:
             pass
 
 
+def _resolve_pr_key(state: dict, key: str) -> str | None:
+    """Resolve a user-typed PR key case-insensitively to its tracked form."""
+    known = list((state.get("prs") or {}).keys()) + list((state.get("alerts") or {}).keys())
+    if key in known:
+        return key
+    lowered = key.lower()
+    for candidate in known:
+        if candidate.lower() == lowered:
+            return candidate
+    return None
+
+
 def handle_commands(
     state: dict, telegram: Telegram, chat_id: str, messages: list[dict], login: str | None = None,
     config: dict | None = None,
@@ -1282,10 +1294,10 @@ def handle_commands(
                 else:
                     telegram.send(chat_id, "No active alarms to acknowledge.")
                 continue
-            key = parts[1]
-            snap = (state.get("prs") or {}).get(key)
-            if snap is None:
-                telegram.send(chat_id, f"Unknown PR {key}. Use /prs to list tracked PRs.")
+            key = _resolve_pr_key(state, parts[1])
+            snap = (state.get("prs") or {}).get(key) if key else None
+            if key is None or snap is None:
+                telegram.send(chat_id, f"Unknown PR {parts[1]}. Use /prs to list tracked PRs.")
                 continue
             record = alerts_state.setdefault(key, {})
             record["ack_fingerprint"] = fingerprint_snapshot(snap)
@@ -1299,9 +1311,11 @@ def handle_commands(
             if key is None or hours is None:
                 telegram.send(chat_id, "Usage: /snooze [duration] <repo>#<number> (e.g. /snooze 1d me/repo#12)")
                 continue
-            if key not in (state.get("prs") or {}) and key not in (state.get("alerts") or {}):
+            resolved = _resolve_pr_key(state, key)
+            if resolved is None:
                 telegram.send(chat_id, f"Unknown PR {key}. Use /prs to list tracked PRs.")
                 continue
+            key = resolved
             record = state.setdefault("alerts", {}).setdefault(key, {})
             record["snoozed_until"] = now + hours * 3600
             telegram.send(chat_id, f"Snoozed {key} for {hours:g} hour(s).")
