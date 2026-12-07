@@ -976,6 +976,10 @@ def run_watchers(
             if record.get("fingerprint") != fp:
                 deliver(key, "warning", f"<b>🟡 WARNING LOG { _esc(name) }</b>\n• {_esc(path)}: file not found", target, fp)
             continue
+        keyword = str(entry["keyword"])
+        needle = keyword.lower() if entry.get("ignore_case") else keyword
+        hits = 0
+        new_offset = int(record.get("offset") or 0)
         try:
             size = path.stat().st_size
             offset = int(record.get("offset") or 0)
@@ -986,21 +990,19 @@ def run_watchers(
                 continue
             if size < offset:
                 offset = 0
-            with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            new_offset = offset
+            with path.open("rb") as handle:
                 handle.seek(offset)
-                new_lines = handle.readlines()
-                new_offset = handle.tell()
+                for raw_line in handle:
+                    new_offset += len(raw_line)
+                    line = raw_line.decode("utf-8", errors="ignore")
+                    if needle in (line.lower() if entry.get("ignore_case") else line):
+                        hits += 1
         except OSError as exc:
             fp = f"error:{exc}"
             if record.get("fingerprint") != fp:
                 deliver(key, "warning", f"<b>🟡 WARNING LOG { _esc(name) }</b>\n• {_esc(path)}: {_esc(exc)}", target, fp)
             continue
-        keyword = str(entry["keyword"])
-        needle = keyword.lower() if entry.get("ignore_case") else keyword
-        hits = sum(
-            1 for line in new_lines
-            if (needle in (line.lower() if entry.get("ignore_case") else line))
-        )
         if hits < int(entry.get("threshold", 1)):
             record["offset"] = new_offset
             record["fingerprint"] = f"offset:{new_offset}"
