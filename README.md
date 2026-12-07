@@ -53,13 +53,18 @@ everything is quiet, so it works as a daily 8am briefing from cron.
 
 Telegram commands (only your chat id is obeyed):
 
-- `/status` — watching count + mute state
+- `/status` — watching count, active alarms, last sweep + mute state
 - `/prs` — list tracked PRs
 - `/digest` — send the morning digest now
 - `/ack me/repo#12` — acknowledge that PR's alarm (stops repeats until it changes)
 - `/snooze 1d me/repo#12` — snooze one PR (`30m`/`2h`/`1d`)
 - `/mute 2` — silence all alerts for 2 hours (`/mute` alone = 1 hour; also accepts `30m`, `2h`, `1d`)
 - `/unmute` — resume alerts
+- `/help`, `/ping`, `/whoami` — help, liveness, this chat's id
+
+Alerts are formatted messages with inline buttons (**Open PR**, **Ack**,
+**Snooze 1d**, **Mute repo**) — tap instead of typing. When a PR's status
+changes, its existing alert message is edited in place.
 
 Alerts are tiered: **critical** (failing CI, conflicts, changes
 requested — repeats hourly until acked or changed), **warning**

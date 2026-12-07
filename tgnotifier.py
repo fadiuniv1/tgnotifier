@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
+import html
 import json
 import os
 import shutil
@@ -33,7 +35,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
 STATE_VERSION = 1
@@ -289,12 +291,70 @@ class Telegram:
             raise NotifyError(f"Telegram {method} failed: {body.get('description') or 'unknown error'}")
         return body.get("result") or {}
 
-    def send(self, chat_id: str | int, text: str) -> None:
-        self._call("sendMessage", {
+    def send(
+        self,
+        chat_id: str | int,
+        text: str,
+        reply_markup: dict | None = None,
+        parse_mode: str | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> dict:
+        payload: dict[str, object] = {
             "chat_id": chat_id,
             "text": text[:4000],
             "disable_web_page_preview": "true",
-        })
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = json.dumps(reply_markup)
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_to_message_id is not None:
+            payload["reply_to_message_id"] = reply_to_message_id
+        result = self._call("sendMessage", payload)
+        return result if isinstance(result, dict) else {}
+
+    def edit_message(
+        self,
+        chat_id: str | int,
+        message_id: int,
+        text: str,
+        reply_markup: dict | None = None,
+        parse_mode: str | None = None,
+    ) -> dict:
+        payload: dict[str, object] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text[:4000],
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = json.dumps(reply_markup)
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        result = self._call("editMessageText", payload)
+        return result if isinstance(result, dict) else {}
+
+    def answer_callback(self, callback_id: str, text: str | None = None) -> None:
+        payload: dict[str, object] = {"callback_query_id": callback_id}
+        if text:
+            payload["text"] = text[:200]
+        self._call("answerCallbackQuery", payload)
+
+    def send_chat_action(self, chat_id: str | int, action: str = "typing") -> None:
+        self._call("sendChatAction", {"chat_id": chat_id, "action": action})
+
+    def set_my_commands(self) -> None:
+        commands = [
+            {"command": "help", "description": "Show available commands"},
+            {"command": "status", "description": "Watcher status"},
+            {"command": "prs", "description": "List tracked PRs"},
+            {"command": "digest", "description": "Send the morning digest now"},
+            {"command": "ack", "description": "Acknowledge a PR alarm: /ack owner/repo#12"},
+            {"command": "snooze", "description": "Snooze a PR: /snooze 1d owner/repo#12"},
+            {"command": "mute", "description": "Silence all alerts: /mute 2h"},
+            {"command": "unmute", "description": "Resume alerts"},
+            {"command": "ping", "description": "Check the bot is alive"},
+        ]
+        self._call("setMyCommands", {"commands": json.dumps(commands)})
 
     def updates(self, offset: int | None = None, timeout_poll: int = 0) -> list[dict]:
         payload: dict[str, object] = {"timeout": timeout_poll}
@@ -459,6 +519,59 @@ def format_alert(repo: str, pr: dict, changes: list[str], level: str | None = No
     return "\n".join(lines)
 
 
+LEVEL_ICON = {"critical": "🔴", "warning": "🟡", "info": "🔵"}
+
+
+def _esc(text: object) -> str:
+    return html.escape(str(text), quote=True)
+
+
+def callback_alias(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+
+def format_alert_html(alert: dict) -> str:
+    """HTML alert body. Every dynamic value is escaped before interpolation."""
+    level = str(alert.get("level") or "info")
+    icon = LEVEL_ICON.get(level, "🔵")
+    key = str(alert.get("key") or "")
+    if alert.get("pr") is None:
+        return f"<b>{icon} INFO { _esc(key) } is no longer open</b>"
+    pr = alert["pr"]
+    lines = [
+        f"<b>{icon} { _esc(level.upper()) } {_esc(alert.get('repo'))}#{pr['number']} — {_esc(pr.get('title'))}</b>"
+    ]
+    if alert.get("reason"):
+        lines.append(f"Reason: {_esc(alert['reason'])}")
+    for change in alert.get("changes") or []:
+        lines.append(f"• {_esc(change)}")
+    failed = failing_checks(pr)
+    if failed:
+        lines.append("Failing checks: " + _esc(", ".join(failed[:5])))
+    url = str(pr.get("url") or "")
+    if url.startswith("https://github.com/"):
+        lines.append(f'<a href="{_esc(url)}">Open PR</a>')
+    return "\n".join(lines)
+
+
+def alert_keyboard(alert: dict, callback_map: dict) -> dict:
+    """Inline buttons for one alert; registers the short callback alias."""
+    key = str(alert.get("key") or "")
+    alias = callback_alias(key)
+    callback_map[alias] = key
+    rows = []
+    pr = alert.get("pr") or {}
+    url = str(pr.get("url") or "")
+    if url.startswith("https://github.com/"):
+        rows.append([{"text": "Open PR", "url": url}])
+    rows.append([
+        {"text": "Ack", "callback_data": f"ack:{alias}"},
+        {"text": "Snooze 1d", "callback_data": f"snooze:{alias}"},
+        {"text": "Mute repo 1d", "callback_data": f"muterepo:{alias}"},
+    ])
+    return {"inline_keyboard": rows}
+
+
 def age_days(updated_at: str, now: datetime | None = None) -> float | None:
     if not updated_at:
         return None
@@ -555,27 +668,49 @@ def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tup
         stale_days=float(state.get("stale_days") or 7),
         login=login,
     )
+    proposed_map = dict(state.get("callback_map") or {})
     texts: list[str] = []
-    for alert in alerts:
-        if alert["pr"] is None:
-            texts.append(f"[CLOSED] {alert['key']} is no longer open")
-        else:
-            texts.append(format_alert(alert["repo"], alert["pr"], alert["changes"], alert["level"]))
-    # Advance state only after a successful send: if sending fails the
-    # exception propagates with old state intact, so the next cycle
-    # retries the same alerts instead of silently dropping them.
-    if texts and not muted:
-        telegram.send(chat_id, "\n\n".join(texts))
+    if not muted:
+        # Per-alert HTML messages with inline buttons. State advances only
+        # after successful delivery: a failed send propagates with old
+        # state intact, so the next cycle retries instead of dropping alerts.
         for alert in alerts:
+            text = format_alert_html(alert)
+            texts.append(text)
+            markup = alert_keyboard(alert, proposed_map)
+            record_before = proposed_alerts.get(alert["key"]) or {}
+            message_id = record_before.get("message_id")
+            edited = False
+            if message_id and record_before.get("fingerprint") != alert["fingerprint"]:
+                try:
+                    telegram.edit_message(
+                        chat_id, int(message_id), text,
+                        reply_markup=markup, parse_mode="HTML",
+                    )
+                    edited = True
+                except NotifyError:
+                    edited = False
+            if not edited:
+                result = telegram.send(
+                    chat_id, text, reply_markup=markup, parse_mode="HTML",
+                )
+                if isinstance(result, dict) and result.get("message_id") is not None:
+                    message_id = result["message_id"]
             record = proposed_alerts.setdefault(alert["key"], {})
             record.update({
                 "fingerprint": alert["fingerprint"],
                 "last_level": alert["level"],
                 "last_sent": now_ts,
                 "count": int(record.get("count") or 0) + 1,
+                "last_text": text,
             })
+            if message_id is not None:
+                record["message_id"] = message_id
     state["prs"] = current
     state["alerts"] = {k: v for k, v in proposed_alerts.items() if k in current}
+    state["callback_map"] = {
+        alias: key for alias, key in proposed_map.items() if key in current
+    }
     state["last_sweep"] = now_ts
     if muted:
         return 0, []
@@ -607,6 +742,53 @@ def parse_mute_hours(text: str) -> float | None:
     return parse_duration_token(parts[1])
 
 
+def handle_callbacks(state: dict, telegram: Telegram, chat_id: str, updates: list[dict]) -> None:
+    """Inline-button taps. Only the allowlisted chat is obeyed."""
+    now = time.time()
+    for upd in updates:
+        callback = upd.get("callback_query")
+        if not isinstance(callback, dict):
+            continue
+        message = callback.get("message") or {}
+        sender_chat = str((message.get("chat") or {}).get("id") or "")
+        if sender_chat != str(chat_id):
+            continue
+        callback_id = str(callback.get("id") or "")
+        action, _, alias = str(callback.get("data") or "").partition(":")
+        key = (state.get("callback_map") or {}).get(alias)
+        if not key or action not in {"ack", "snooze", "muterepo"}:
+            try:
+                telegram.answer_callback(callback_id, "Unknown alert")
+            except NotifyError:
+                pass
+            continue
+        alerts_state = state.setdefault("alerts", {})
+        record = alerts_state.setdefault(key, {})
+        if action == "ack":
+            snap = (state.get("prs") or {}).get(key)
+            if snap is not None:
+                record["ack_fingerprint"] = fingerprint_snapshot(snap)
+            suffix, toast = "\n\n<b>ACKED</b>", "Acknowledged"
+        elif action == "snooze":
+            record["snoozed_until"] = now + 86400
+            suffix, toast = "\n\n<b>SNOOZED 1d</b>", "Snoozed 1 day"
+        else:  # muterepo
+            repo = key.rsplit("#", 1)[0]
+            state.setdefault("repo_snoozed_until", {})[repo] = now + 86400
+            suffix, toast = "\n\n<b>REPO MUTED 1d</b>", "Repo muted 1 day"
+        try:
+            telegram.answer_callback(callback_id, toast)
+        except NotifyError:
+            pass
+        message_id = message.get("message_id")
+        base = str(record.get("last_text") or _esc(key))
+        if message_id is not None:
+            try:
+                telegram.edit_message(chat_id, int(message_id), base + suffix, parse_mode="HTML")
+            except NotifyError:
+                pass
+
+
 def process_updates(
     state: dict, telegram: Telegram, chat_id: str, updates: list[dict], login: str | None = None
 ) -> None:
@@ -615,12 +797,40 @@ def process_updates(
     Consume-on-failure prevents the same commands being replayed every
     poll cycle while Telegram is unreachable.
     """
+    messages = [u for u in updates if isinstance(u.get("message"), dict)]
     try:
-        handle_commands(state, telegram, chat_id, updates, login=login)
+        handle_callbacks(state, telegram, chat_id, updates)
+    except NotifyError as exc:
+        print(f"tgnotifier: callback handling failed: {exc}", file=sys.stderr)
+    try:
+        handle_commands(state, telegram, chat_id, messages, login=login)
     except NotifyError as exc:
         print(f"tgnotifier: command reply failed: {exc}", file=sys.stderr)
     if updates:
         state["offset"] = int(updates[-1].get("update_id") or 0) + 1
+
+
+HELP_TEXT = (
+    "tgnotifier — GitHub PR watcher\n\n"
+    "/status — watcher status\n"
+    "/prs — list tracked PRs\n"
+    "/digest — morning digest now\n"
+    "/ack <repo>#<n> — acknowledge an alarm\n"
+    "/snooze 1d <repo>#<n> — snooze one PR\n"
+    "/mute 2h — silence all alerts\n"
+    "/unmute — resume alerts\n"
+    "/ping — is the bot alive?\n"
+    "/whoami — show this chat id"
+)
+
+
+def _typing(telegram: Telegram, chat_id: str) -> None:
+    action = getattr(telegram, "send_chat_action", None)
+    if callable(action):
+        try:
+            action(chat_id, "typing")
+        except NotifyError:
+            pass
 
 
 def handle_commands(
@@ -635,12 +845,29 @@ def handle_commands(
         if sender_chat not in allowed or not text:
             continue
         cmd = text.split()[0].lower().split("@")[0]
-        if cmd == "/status":
+        if cmd in {"/help", "/start"}:
+            telegram.send(chat_id, HELP_TEXT)
+        elif cmd == "/ping":
+            telegram.send(chat_id, f"pong — tgnotifier {__version__}")
+        elif cmd == "/whoami":
+            telegram.send(chat_id, f"chat_id: {sender_chat}")
+        elif cmd == "/status":
             muted = float(state.get("muted_until") or 0) > now
+            active = sum(
+                1 for v in (state.get("alerts") or {}).values()
+                if str(v.get("last_level") or "") in {"critical", "warning"}
+            )
+            last = state.get("last_sweep")
+            last_text = (
+                datetime.fromtimestamp(float(last), timezone.utc).isoformat()
+                if last else "never"
+            )
             telegram.send(
                 chat_id,
                 f"tgnotifier {__version__}\n"
                 f"watching {len(state.get('prs') or {})} PR(s)\n"
+                f"active alarms: {active}\n"
+                f"last sweep: {last_text}\n"
                 f"muted: {'yes' if muted else 'no'}",
             )
         elif cmd == "/ack":
@@ -693,17 +920,21 @@ def handle_commands(
             if not login:
                 telegram.send(chat_id, "Digest unavailable: login unknown.")
                 continue
+            _typing(telegram, chat_id)
             try:
                 send_digest(state, login, chat_id, telegram)
             except NotifyError as exc:
                 telegram.send(chat_id, f"Digest failed: {exc}")
         elif cmd == "/prs":
+            _typing(telegram, chat_id)
             prs = state.get("prs") or {}
             if not prs:
                 telegram.send(chat_id, "No open PRs tracked yet.")
             else:
                 lines = [f"{k} [{v.get('status')}] {v.get('title')}" for k, v in sorted(prs.items())]
                 telegram.send(chat_id, "\n".join(lines[:20]))
+        elif cmd.startswith("/"):
+            telegram.send(chat_id, f"Unknown command {cmd}. Use /help.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -756,6 +987,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     state = load_state(state_path)
+    state["stale_days"] = args.stale_days
 
     if args.digest:
         try:
@@ -765,6 +997,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"tgnotifier: {exc}", file=sys.stderr)
             return 2
         return 0
+
+    if not args.once:
+        try:
+            telegram.set_my_commands()
+        except NotifyError as exc:
+            print(f"tgnotifier: warning: could not register commands: {exc}", file=sys.stderr)
 
     while True:
         try:
