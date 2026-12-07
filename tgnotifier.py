@@ -312,9 +312,11 @@ def load_state(path: Path) -> dict:
         return {"version": STATE_VERSION, "prs": {}, "muted_until": 0, "offset": None}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"tgnotifier: warning: ignoring unreadable state file {path}: {exc}", file=sys.stderr)
         return {"version": STATE_VERSION, "prs": {}, "muted_until": 0, "offset": None}
     if not isinstance(data, dict) or not isinstance(data.get("prs"), dict):
+        print(f"tgnotifier: warning: ignoring state file {path}: unexpected shape", file=sys.stderr)
         return {"version": STATE_VERSION, "prs": {}, "muted_until": 0, "offset": None}
     return {
         "version": STATE_VERSION,
