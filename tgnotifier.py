@@ -1013,9 +1013,8 @@ def run_watchers(
         )
         if deliver(key, level, text, target, f"hits:{new_offset}:{hits}"):
             record["offset"] = new_offset
-        elif muted or quiet:
-            record["offset"] = new_offset
-            record["fingerprint"] = f"hits:{new_offset}:{hits}"
+        # Suppressed (mute/quiet) or failed sends keep the old offset, so
+        # the same lines alert on a later cycle instead of being lost.
     return sent
 
 

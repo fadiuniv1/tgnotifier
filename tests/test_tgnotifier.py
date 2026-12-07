@@ -585,6 +585,23 @@ class TestWatchers(unittest.TestCase):
             self.assertIn("LOG app", fake.sent[-1][1])
             self.assertEqual(tg.run_watchers(state, cfg, fake, "123", self.NOW + 20), 0)
 
+
+    def test_logwatch_muted_alert_fires_after_unmute(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "app.log"
+            log.write_text("ok\n", encoding="utf-8")
+            state = tg.load_state(Path(tempfile.mktemp()))
+            state["muted_until"] = 2000.0
+            fake = FakeTelegram()
+            cfg = {"quiet_hours": None, "stale_days": 7.0, "repos": None, "rules": {},
+                   "uptime": [], "logwatch": [{"name": "app", "path": str(log), "keyword": "ERROR", "ignore_case": False, "threshold": 1}]}
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", 1000.0), 0)  # baseline
+            with log.open("a", encoding="utf-8") as f:
+                f.write("ERROR new\n")
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", 1100.0), 0)  # muted
+            state["muted_until"] = 0
+            self.assertEqual(tg.run_watchers(state, cfg, fake, "123", 1200.0), 1)
+
     def test_config_parses_watchers(self):
         fd, path = tempfile.mkstemp(suffix=".toml")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
