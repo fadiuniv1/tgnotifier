@@ -56,7 +56,7 @@ Telegram commands (only your chat id is obeyed):
 - `/status` — watching count + mute state
 - `/prs` — list tracked PRs
 - `/digest` — send the morning digest now
-- `/mute 2` — silence alerts for 2 hours (`/mute` alone = 1 hour)
+- `/mute 2` — silence alerts for 2 hours (`/mute` alone = 1 hour; also accepts `30m`, `2h`, `1d`)
 - `/unmute` — resume alerts
 
 State lives in `.tgnotifier-state.json` next to where you run it.

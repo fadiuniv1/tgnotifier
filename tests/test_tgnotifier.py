@@ -221,5 +221,37 @@ class TestAtomicState(unittest.TestCase):
             self.assertEqual([p.name for p in Path(td).iterdir()], ["state.json"])
 
 
+class TestMuteParsing(unittest.TestCase):
+    def test_suffixes(self):
+        self.assertEqual(tg.parse_mute_hours("/mute"), 1.0)
+        self.assertEqual(tg.parse_mute_hours("/mute 2"), 2.0)
+        self.assertEqual(tg.parse_mute_hours("/mute 2h"), 2.0)
+        self.assertEqual(tg.parse_mute_hours("/mute 30m"), 0.5)
+        self.assertEqual(tg.parse_mute_hours("/mute 1d"), 24.0)
+
+    def test_invalid_durations(self):
+        self.assertIsNone(tg.parse_mute_hours("/mute soon"))
+        self.assertIsNone(tg.parse_mute_hours("/mute 0"))
+        self.assertIsNone(tg.parse_mute_hours("/mute -2h"))
+
+    def test_invalid_mute_changes_nothing(self):
+        state = {"prs": {}, "muted_until": 0}
+        fake = FakeTelegram()
+        msgs = [{"message": {"chat": {"id": 123}, "text": "/mute soon"}}]
+        tg.handle_commands(state, fake, "123", msgs)
+        self.assertEqual(state["muted_until"], 0)
+        self.assertIn("Usage:", fake.sent[0][1])
+
+    def test_offset_advances_when_reply_fails(self):
+        class RaisingTelegram:
+            def send(self, chat_id, text):
+                raise tg.NotifyError("down")
+
+        state = {"prs": {}, "muted_until": 0, "offset": None}
+        msgs = [{"update_id": 41, "message": {"chat": {"id": 123}, "text": "/status"}}]
+        tg.process_updates(state, RaisingTelegram(), "123", msgs)
+        self.assertEqual(state["offset"], 42)
+
+
 if __name__ == "__main__":
     unittest.main()
