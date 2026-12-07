@@ -260,5 +260,25 @@ class TestMuteParsing(unittest.TestCase):
         self.assertEqual(state["offset"], 42)
 
 
+class TestAlertRetry(unittest.TestCase):
+    def test_failed_send_does_not_advance_state(self):
+        state = tg.load_state(Path(tempfile.mktemp()))
+
+        class RaisingTelegram:
+            def send(self, chat_id, text):
+                raise tg.NotifyError("down")
+
+        with patch.object(tg, "fetch_prs", return_value=[sample_pr()]):
+            with self.assertRaises(tg.NotifyError):
+                tg.sweep_once(state, "me", "123", RaisingTelegram())
+        self.assertEqual(state["prs"], {})
+
+        fake = FakeTelegram()
+        with patch.object(tg, "fetch_prs", return_value=[sample_pr()]):
+            sent, _ = tg.sweep_once(state, "me", "123", fake)
+        self.assertEqual(sent, 1)
+        self.assertIn("me/repo#1", state["prs"])
+
+
 if __name__ == "__main__":
     unittest.main()
