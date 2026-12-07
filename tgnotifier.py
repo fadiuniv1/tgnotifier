@@ -467,6 +467,42 @@ def sweep_once(state: dict, login: str, chat_id: str, telegram: Telegram) -> tup
     return len(alerts), alerts
 
 
+def parse_mute_hours(text: str) -> float | None:
+    """Parse `/mute` duration: bare hours, or suffix m/h/d. None = invalid."""
+    parts = text.split()
+    if len(parts) < 2:
+        return 1.0
+    token = parts[1].strip().lower()
+    multiplier = 1.0
+    if token.endswith("m"):
+        multiplier, token = 1 / 60, token[:-1]
+    elif token.endswith("h"):
+        token = token[:-1]
+    elif token.endswith("d"):
+        multiplier, token = 24.0, token[:-1]
+    try:
+        hours = float(token) * multiplier
+    except ValueError:
+        return None
+    return hours if hours > 0 else None
+
+
+def process_updates(
+    state: dict, telegram: Telegram, chat_id: str, updates: list[dict], login: str | None = None
+) -> None:
+    """Handle one batch, then advance the offset even if a reply failed.
+
+    Consume-on-failure prevents the same commands being replayed every
+    poll cycle while Telegram is unreachable.
+    """
+    try:
+        handle_commands(state, telegram, chat_id, updates, login=login)
+    except NotifyError as exc:
+        print(f"tgnotifier: command reply failed: {exc}", file=sys.stderr)
+    if updates:
+        state["offset"] = int(updates[-1].get("update_id") or 0) + 1
+
+
 def handle_commands(
     state: dict, telegram: Telegram, chat_id: str, messages: list[dict], login: str | None = None
 ) -> None:
@@ -488,14 +524,11 @@ def handle_commands(
                 f"muted: {'yes' if muted else 'no'}",
             )
         elif cmd == "/mute":
-            parts = text.split()
-            hours = 1.0
-            if len(parts) > 1:
-                try:
-                    hours = float(parts[1].rstrip("h"))
-                except ValueError:
-                    hours = 1.0
-            state["muted_until"] = now + max(0.0, hours) * 3600
+            hours = parse_mute_hours(text)
+            if hours is None:
+                telegram.send(chat_id, "Usage: /mute [hours|30m|2h|1d]")
+                continue
+            state["muted_until"] = now + hours * 3600
             telegram.send(chat_id, f"Muted for {hours:g} hour(s).")
         elif cmd == "/unmute":
             state["muted_until"] = 0
@@ -582,8 +615,7 @@ def main(argv: list[str] | None = None) -> int:
             # Drain Telegram commands between sweeps.
             updates = telegram.updates(offset=state.get("offset"), timeout_poll=0)
             if updates:
-                handle_commands(state, telegram, args.chat_id, updates, login=login)
-                state["offset"] = int(updates[-1].get("update_id") or 0) + 1
+                process_updates(state, telegram, args.chat_id, updates, login=login)
             sent, _lines = sweep_once(state, login, args.chat_id, telegram)
             save_state(state_path, state)
             if sent:
