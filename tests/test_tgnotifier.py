@@ -437,5 +437,36 @@ class TestRichReplies(unittest.TestCase):
         self.assertIn("pong", fake.sent[-1][1])
 
 
+class TestToolWarnings(unittest.TestCase):
+    def test_warning_throttled_per_type_per_day(self):
+        state = {"warnings": {}}
+        fake = FakeTelegram()
+        self.assertTrue(tg.notify_warning(state, fake, "123", "truncation", "cut off", now_ts=1000.0))
+        self.assertFalse(tg.notify_warning(state, fake, "123", "truncation", "again", now_ts=2000.0))
+        self.assertTrue(tg.notify_warning(state, fake, "123", "gh-auth", "expired", now_ts=2000.0))
+        self.assertTrue(tg.notify_warning(state, fake, "123", "truncation", "next day", now_ts=1000.0 + 86400))
+        self.assertIn("warning [truncation]", fake.sent[0][1])
+
+    def test_sweep_routes_truncation_warning(self):
+        def fake_fetch(login, warnings_out=None):
+            if warnings_out is not None:
+                warnings_out.append("more than 100 owned repositories")
+            return [sample_pr()]
+
+        state = tg.load_state(Path(tempfile.mktemp()))
+        fake = FakeTelegram()
+        with patch.object(tg, "fetch_prs", side_effect=fake_fetch):
+            tg.sweep_once(state, "me", "123", fake)
+        texts = [m[1] for m in fake.sent]
+        self.assertTrue(any("warning [truncation]" in x for x in texts))
+        self.assertIn("truncation", state["warnings"])
+
+    def test_status_shows_last_error(self):
+        state = {"prs": {}, "alerts": {}, "muted_until": 0, "last_error": {"message": "gh down", "at": 1}}
+        fake = FakeTelegram()
+        tg.handle_commands(state, fake, "123", [{"message": {"chat": {"id": 123}, "text": "/status"}}])
+        self.assertIn("last error: gh down", fake.sent[0][1])
+
+
 if __name__ == "__main__":
     unittest.main()
