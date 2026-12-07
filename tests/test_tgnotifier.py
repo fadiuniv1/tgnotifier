@@ -468,5 +468,74 @@ class TestToolWarnings(unittest.TestCase):
         self.assertIn("last error: gh down", fake.sent[0][1])
 
 
+class TestConfig(unittest.TestCase):
+    def write_cfg(self, text):
+        fd, path = tempfile.mkstemp(suffix=".toml")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    def test_parse_full_config(self):
+        path = self.write_cfg(
+            'quiet_hours = "22:00-08:00"\n'
+            'stale_days = 3\n'
+            'repos = ["me/a"]\n'
+            '[[watch]]\n'
+            'repo = "me/a"\n'
+            'stale_days = 14\n'
+            'chat_id = "999"\n'
+        )
+        cfg = tg.load_config(path)
+        self.assertEqual(cfg["quiet_hours"], (22 * 60, 8 * 60))
+        self.assertEqual(cfg["stale_days"], 3.0)
+        self.assertEqual(cfg["repos"], {"me/a"})
+        self.assertEqual(cfg["rules"]["me/a"]["chat_id"], "999")
+        self.assertEqual(cfg["rules"]["me/a"]["stale_days"], 14.0)
+
+    def test_invalid_configs_raise(self):
+        for text in ['quiet_hours = "25:00-08:00"', 'quiet_hours = "soon"', '[[watch]]\nstale_days = 3', 'repos = "me/a"']:
+            with self.assertRaises(tg.NotifyError):
+                tg.load_config(self.write_cfg(text))
+
+    def test_quiet_window_wraps_midnight(self):
+        window = (22 * 60, 8 * 60)
+        self.assertTrue(tg._quiet_at(23 * 60, window))
+        self.assertTrue(tg._quiet_at(3 * 60, window))
+        self.assertFalse(tg._quiet_at(12 * 60, window))
+        self.assertFalse(tg._quiet_at(8 * 60, window))
+
+    def test_quiet_suppresses_warning_but_not_critical(self):
+        warn_pr = sample_pr(updatedAt="2025-12-20T00:00:00Z")  # stale ~12d, clean checks
+        alerts, _ = tg.decide_alerts([warn_pr], {}, {}, {}, tg.time.mktime((2026, 1, 1, 12, 0, 0, 0, 0, -1)), stale_days=7, login="me", quiet=True)
+        self.assertEqual(alerts, [])
+        crit_pr = sample_pr(number=2, checks=[{"name": "t", "status": "COMPLETED", "conclusion": "FAILURE"}])
+        alerts, _ = tg.decide_alerts([crit_pr], {}, {}, {}, 1767225600.0, stale_days=7, login="me", quiet=True)
+        self.assertEqual(alerts[0]["level"], "critical")
+
+    def test_per_repo_stale_override(self):
+        pr = sample_pr(updatedAt="2025-12-20T00:00:00Z")  # 12d before epoch below
+        alerts, _ = tg.decide_alerts([pr], {}, {}, {}, 1767225600.0, stale_days=7, login="me", stale_by_repo={"me/repo": 30})
+        self.assertEqual(alerts[0]["level"], "info")
+
+    def test_sweep_routes_alert_to_rule_chat(self):
+        state = tg.load_state(Path(tempfile.mktemp()))
+        fake = FakeTelegram()
+        cfg = {"quiet_hours": None, "stale_days": 7.0, "repos": None,
+               "rules": {"me/repo": {"chat_id": "999"}}}
+        with patch.object(tg, "fetch_prs", return_value=[sample_pr()]):
+            tg.sweep_once(state, "me", "123", fake, config=cfg)
+        self.assertEqual(fake.sent[0][0], "999")
+
+    def test_sweep_repos_allowlist_filters(self):
+        state = tg.load_state(Path(tempfile.mktemp()))
+        fake = FakeTelegram()
+        cfg = {"quiet_hours": None, "stale_days": 7.0, "repos": {"other/repo"}, "rules": {}}
+        with patch.object(tg, "fetch_prs", return_value=[sample_pr()]):
+            sent, _ = tg.sweep_once(state, "me", "123", fake, config=cfg)
+        self.assertEqual(sent, 0)
+        self.assertEqual(state["prs"], {})
+
+
 if __name__ == "__main__":
     unittest.main()
