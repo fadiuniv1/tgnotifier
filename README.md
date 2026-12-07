@@ -56,8 +56,15 @@ Telegram commands (only your chat id is obeyed):
 - `/status` — watching count + mute state
 - `/prs` — list tracked PRs
 - `/digest` — send the morning digest now
-- `/mute 2` — silence alerts for 2 hours (`/mute` alone = 1 hour; also accepts `30m`, `2h`, `1d`)
+- `/ack me/repo#12` — acknowledge that PR's alarm (stops repeats until it changes)
+- `/snooze 1d me/repo#12` — snooze one PR (`30m`/`2h`/`1d`)
+- `/mute 2` — silence all alerts for 2 hours (`/mute` alone = 1 hour; also accepts `30m`, `2h`, `1d`)
 - `/unmute` — resume alerts
+
+Alerts are tiered: **critical** (failing CI, conflicts, changes
+requested — repeats hourly until acked or changed), **warning**
+(stale PRs — repeats daily), **info** (new/mergeable/closed). A PR
+quiet for 30 days escalates to critical.
 
 State lives in `.tgnotifier-state.json` next to where you run it.
 Delete it to start fresh. It never contains your token.
