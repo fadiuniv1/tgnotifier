@@ -278,12 +278,19 @@ def diff_snapshots(old: dict, new: dict) -> list[str]:
 # ---------------------------------------------------------------------------
 
 class Telegram:
-    def __init__(self, token: str, timeout: int = 30):
+    def __init__(
+        self, token: str, timeout: int = 30,
+        api_base_template: str | None = None,
+    ):
         self.token = token
         self.timeout = timeout
+        template = api_base_template or os.environ.get(
+            "TGNOTIFIER_API_BASE", "https://api.telegram.org/bot{token}"
+        )
+        self.api_base = template.format(token=token).rstrip("/")
 
     def _call(self, method: str, payload: dict) -> dict:
-        url = TELEGRAM_API.format(token=self.token, method=method)
+        url = f"{self.api_base}/{method}"
         data = urllib.parse.urlencode(payload).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST")
         try:
